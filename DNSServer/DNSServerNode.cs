@@ -37,6 +37,7 @@ using cloud.charging.open.protocols.WWCP.Node.Logging;
 using cloud.charging.open.protocols.WWCP.Node.Certificates;
 using cloud.charging.open.protocols.WWCP.Node.Configuration;
 using cloud.charging.open.protocols.WWCP.Node.SecureShell;
+using cloud.charging.open.protocols.WWCP.Node.Systemd;
 
 using cloud.charging.open.DNSServer.CommandLine;
 using cloud.charging.open.DNSServer.SecureShell;
@@ -149,6 +150,27 @@ namespace cloud.charging.open.DNSServer
         public DNSServerSettings  Settings     { get; private set; }
 
         /// <summary>
+        /// The UDP sockets a service manager bound for DNS - systemd, from a
+        /// .socket unit -, answered on instead of what "port" and "listen"
+        /// say; none where DNS binds its own.
+        /// </summary>
+        public IReadOnlyList<Socket>  InheritedUDPSockets  { get; } = [];
+
+        /// <summary>
+        /// The TCP sockets a service manager bound for DNS, accepted on
+        /// instead of what "port" and "listen" say; none where DNS binds its
+        /// own.
+        /// </summary>
+        public IReadOnlyList<Socket>  InheritedTCPSockets  { get; } = [];
+
+        /// <summary>
+        /// Whether DNS answers on sockets systemd handed over,
+        /// rather than on its own.
+        /// </summary>
+        public Boolean            SocketsInherited
+            => InheritedUDPSockets.Count + InheritedTCPSockets.Count > 0;
+
+        /// <summary>
         /// The records answered with.
         /// </summary>
         public ResourceRecords    Records      { get; }
@@ -249,6 +271,7 @@ namespace cloud.charging.open.DNSServer
         /// <param name="SSH">What the program says about the SSH server.</param>
         /// <param name="Web">What the program says of HTTPS and of the reverse proxies in front.</param>
         /// <param name="CommandLine">What the switches of this start say over the "dnsServer" section, or null for nothing.</param>
+        /// <param name="HandedOverSockets">The sockets systemd handed over - those of a .socket unit, SystemdSockets.Current by default; DNS answers on those of its port, UDP and TCP, instead of binding its own.</param>
         public DNSServerNode(org.GraphDefined.Vanaheimr.Hermod.IPAddress? HTTPHostname       = null,
                              IPPort?                                        HTTPPort           = null,
                              HTTPServer?                                    HTTPServer         = null,
@@ -268,7 +291,8 @@ namespace cloud.charging.open.DNSServer
                              Boolean                                        BridgeDebugLog     = true,
                              SSHSettings?                                   SSH                = null,
                              WebConfiguration?                              Web                = null,
-                             Func<DNSServerSettings, DNSServerSettings>?    CommandLine        = null)
+                             Func<DNSServerSettings, DNSServerSettings>?    CommandLine        = null,
+                             SystemdSockets?                                HandedOverSockets  = null)
 
             : base(Kind:                  DNSServerKind,
                    Version:               typeof(DNSServerNode).Assembly.GetName().Version?.ToString(3) ?? "0.0.0",
@@ -308,6 +332,34 @@ namespace cloud.charging.open.DNSServer
 
             #endregion
 
+            #region The sockets systemd handed over for DNS
+
+            if (HandedOverSockets is not null)
+                this.HandedOverSockets = HandedOverSockets;
+
+            // By the port, as every listener of a node takes its socket: the
+            // port is what the configuration and the banner say. Every socket
+            // of it, one for each family the .socket unit binds on a socket of
+            // its own. Switched off is switched off, socket or not: --no-udp
+            // takes none for UDP, and the node says it was left untaken.
+            if (Settings.Port != IPPort.Zero)
+            {
+
+                if (Settings.UDP)
+                    this.InheritedUDPSockets = HandedOverSocketsFor(Settings.Port, SocketType.Dgram,  "DNS over UDP");
+
+                if (Settings.TCP)
+                    this.InheritedTCPSockets = HandedOverSocketsFor(Settings.Port, SocketType.Stream, "DNS over TCP");
+
+                if (SocketsInherited && Settings.Listen is not IPvXAddress)
+                    this.Log.Notice($"\"listen\" of the \"{DNSServerSettings.SectionName}\" section and --listen are not used: the .socket unit says " +
+                                     "where DNS listens.",
+                                    "dnsserver", "systemd");
+
+            }
+
+            #endregion
+
             #region The records
 
             if (!ResourceRecords.TryParse(Settings.Records, Settings.DefaultTTL, out var records, out var recordsError))
@@ -344,13 +396,18 @@ namespace cloud.charging.open.DNSServer
             this.Server = new HermodDNSServer(
                               Transfers,
                               new DNSServerOptions {
-                                  EnableUDPUnicast    = Settings.UDP,
-                                  EnableTCPUnicast    = Settings.TCP,
-                                  EnableUDPMulticast  = false,
-                                  UDPUnicastSocket    = new IPSocket(Settings.Listen, Settings.Port),
-                                  TCPUnicastSocket    = new IPSocket(Settings.Listen, Settings.Port),
+                                  // With sockets from systemd, only on those: a port
+                                  // of its own beside them would be a second server
+                                  // nobody set up, on a port below 1024 it may not have.
+                                  EnableUDPUnicast            = Settings.UDP && (!SocketsInherited || InheritedUDPSockets.Count > 0),
+                                  EnableTCPUnicast            = Settings.TCP && (!SocketsInherited || InheritedTCPSockets.Count > 0),
+                                  EnableUDPMulticast          = false,
+                                  UDPUnicastSocket            = new IPSocket(Settings.Listen, Settings.Port),
+                                  TCPUnicastSocket            = new IPSocket(Settings.Listen, Settings.Port),
+                                  InheritedUDPUnicastSockets  = InheritedUDPSockets,
+                                  InheritedTCPUnicastSockets  = InheritedTCPSockets,
                                   // Requests signed with them are verified, and their answers signed (RFC 8945).
-                                  TSIGKeys            = Settings.TSIGKeys
+                                  TSIGKeys                    = Settings.TSIGKeys
                               }
                           );
 
@@ -553,7 +610,7 @@ namespace cloud.charging.open.DNSServer
         public void ProbePorts()
         {
 
-            if (Settings.Port == IPPort.Zero)
+            if (Settings.Port == IPPort.Zero || SocketsInherited)
                 return;
 
             foreach (var address in ListenAddresses())
@@ -627,10 +684,10 @@ namespace cloud.charging.open.DNSServer
             // Hermod binds before its listeners first wait, and they are not
             // waited for: a bind that failed after the probe is only seen in a
             // socket that is not there.
-            if (Settings.UDP && Server.ActiveUDPUnicastSocket is null)
+            if (Server.Options.EnableUDPUnicast && Server.ActiveUDPUnicastSocket is null)
                 throw new PortUnavailableException(Settings.Port, new SocketException((Int32) SocketError.AddressAlreadyInUse), DNSUDPPort);
 
-            if (Settings.TCP && Server.ActiveTCPUnicastSocket is null)
+            if (Server.Options.EnableTCPUnicast && Server.ActiveTCPUnicastSocket is null)
                 throw new PortUnavailableException(Settings.Port, new SocketException((Int32) SocketError.AddressAlreadyInUse), DNSTCPPort);
 
         }
@@ -711,6 +768,10 @@ namespace cloud.charging.open.DNSServer
         public String ListenersText()
         {
 
+            // Where systemd bound them, which "port" and "listen" do not say.
+            if (SocketsInherited)
+                return String.Join(" and ", InheritedUDPSockets.Concat(InheritedTCPSockets).Select(TextOf)) + " (from systemd)";
+
             var listen    = DNSServerSettings.TextOf(Settings.Listen);
             var listeners = new List<String>();
 
@@ -721,6 +782,32 @@ namespace cloud.charging.open.DNSServer
                 listeners.Add($"tcp://{listen}:{TCPSocket?.Port ?? Settings.Port}");
 
             return String.Join(" and ", listeners);
+
+        }
+
+        /// <summary>
+        /// One socket, as the listeners are said: udp://0.0.0.0:53,
+        /// tcp://[::]:53, or what else it is.
+        /// </summary>
+        private static String TextOf(Socket Socket)
+        {
+
+            var scheme = Socket.SocketType switch {
+                             SocketType.Dgram   => "udp",
+                             SocketType.Stream  => "tcp",
+                             _                  => Socket.SocketType.ToString().ToLowerInvariant()
+                         };
+
+            try
+            {
+                return Socket.LocalEndPoint is IPEndPoint endPoint
+                           ? $"{scheme}://{endPoint}"
+                           : $"{Socket.AddressFamily} {scheme} socket {Socket.LocalEndPoint}".TrimEnd();
+            }
+            catch (ObjectDisposedException)
+            {
+                return $"{scheme} socket, closed";
+            }
 
         }
 

@@ -16,5 +16,10 @@ add and remove them (`dnsServer`, `records`, `aRecords`, `aaaaRecords`,
 A, AAAA, TXT, CNAME, MX, SRV and PTR records, `zones`,
 and `dnsClients` for the machines that may ask over SSH).
 
+Under systemd it answers on the sockets a `.socket` unit hands over for its
+port, UDP and TCP (`HandedOverSockets`, by `HandedOverSocketsFor`). It then
+binds no port of its own, so it needs neither root nor `CAP_NET_BIND_SERVICE`
+for 53.
+
 It is not built alone: [DNSServerCLI](https://github.com/OpenChargingCloud/DNSServerCLI)
 carries it as a submodule beside the libraries it needs, and runs its tests.

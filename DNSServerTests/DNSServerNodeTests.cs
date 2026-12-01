@@ -26,6 +26,7 @@ using org.GraphDefined.Vanaheimr.Hermod;
 
 using cloud.charging.open.protocols.WWCP.Node.Configuration;
 using cloud.charging.open.protocols.WWCP.Node.SecureShell;
+using cloud.charging.open.protocols.WWCP.Node.Systemd;
 using cloud.charging.open.protocols.WWCP.Node.TestKit;
 
 using cloud.charging.open.DNSServer.CommandLine;
@@ -101,8 +102,10 @@ namespace cloud.charging.open.DNSServer.Tests
         /// A DNS server on the loopback address, DNS on ports the system chose,
         /// in the given directory - started.
         /// </summary>
-        private async Task<DNSServerNode> Started(String    Directory,
-                                                  JObject?  Section = null)
+        private async Task<DNSServerNode> Started(String                Directory,
+                                                  JObject?              Section           = null,
+                                                  SystemdSockets?       HandedOverSockets = null,
+                                                  IPPort?               Port              = null)
         {
 
             var file = ConfigFileIn(Directory);
@@ -131,7 +134,8 @@ namespace cloud.charging.open.DNSServer.Tests
                            SSH:               new SSHSettings(Enabled: false),
 
                            // Port 0: the system chooses, for UDP and TCP each.
-                           CommandLine:       settings => settings with { Port = IPPort.Zero }
+                           CommandLine:       settings => settings with { Port = Port ?? IPPort.Zero },
+                           HandedOverSockets: HandedOverSockets ?? SystemdSockets.None
                        );
 
             nodes.Add(node);
@@ -512,6 +516,133 @@ namespace cloud.charging.open.DNSServer.Tests
 
             Assert.That(lines, Has.Length.EqualTo(1));
             Assert.That(lines![0], Does.Contain("other.example.org"));
+
+        }
+
+        #endregion
+
+        #region SocketsFromSystemd_OfThePortOfDNS_AreAnsweredOn_AndNothingIsBound()
+
+        /// <summary>
+        /// The sockets systemd handed over for the port of DNS - bound here by
+        /// the test, as a .socket unit would, UDP and TCP on one port - are
+        /// answered on. The port is held by them, so a probe or a bind of its
+        /// own would have failed the start. A socket of another port is not
+        /// DNS's, and left to the node, which says nobody took it.
+        /// </summary>
+        [Test]
+        public async Task SocketsFromSystemd_OfThePortOfDNS_AreAnsweredOn_AndNothingIsBound()
+        {
+
+            var (udp, tcp)   = SocketsOnOnePort();
+            using var other  = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+
+            other.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+
+            using (udp)
+            using (tcp)
+            {
+
+                var port     = (UInt16) ((System.Net.IPEndPoint) udp.LocalEndPoint!).Port;
+                var sockets  = new SystemdSockets([ new HandedOverSocket("dns",   udp),
+                                                    new HandedOverSocket("dns",   tcp),
+                                                    new HandedOverSocket("other", other) ]);
+
+                var node     = await Started(NewDirectory(),
+                                             HandedOverSockets:  sockets,
+                                             Port:               IPPort.Parse(port));
+
+                await AtTheConsole(node, "aRecords add www.example.org 192.0.2.10 10m");
+
+                var overUDP  = await Ask(node, "www.example.org");
+                var overTCP  = await Ask(node, "www.example.org", OverTCP: true);
+
+                Assert.Multiple(() => {
+
+                    Assert.That(node.SocketsInherited,                       Is.True);
+                    Assert.That(node.InheritedUDPSockets,                    Is.EqualTo(new[] { udp }));
+                    Assert.That(node.InheritedTCPSockets,                    Is.EqualTo(new[] { tcp }));
+                    Assert.That(node.UDPSocket?.Port.ToUInt16(),             Is.EqualTo(port));
+                    Assert.That(node.TCPSocket?.Port.ToUInt16(),             Is.EqualTo(port));
+
+                    Assert.That(overUDP.Addresses,                           Is.EqualTo(new[] { "192.0.2.10" }));
+                    Assert.That(overTCP.Addresses,                           Is.EqualTo(new[] { "192.0.2.10" }));
+
+                    Assert.That(node.ListenersText(),                        Is.EqualTo($"udp://127.0.0.1:{port} and tcp://127.0.0.1:{port} (from systemd)"));
+                    Assert.That(sockets.Untaken.Select(socket => socket.Name), Is.EqualTo(new[] { "other" }));
+
+                });
+
+            }
+
+        }
+
+        #endregion
+
+        #region SocketsFromSystemd_OnlyUDP_IsNoReasonToBindTCP()
+
+        /// <summary>
+        /// A .socket unit with only a datagram socket for the port of DNS: DNS
+        /// answers over UDP on it, and binds no TCP port of its own beside it -
+        /// a second server nobody set up, on a port below 1024 it may not have.
+        /// </summary>
+        [Test]
+        public async Task SocketsFromSystemd_OnlyUDP_IsNoReasonToBindTCP()
+        {
+
+            using var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+
+            udp.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+
+            var port     = IPPort.Parse((UInt16) ((System.Net.IPEndPoint) udp.LocalEndPoint!).Port);
+            var node     = await Started(NewDirectory(),
+                                         HandedOverSockets:  new SystemdSockets([ new HandedOverSocket("dns", udp) ]),
+                                         Port:               port);
+
+            await AtTheConsole(node, "aRecords add www.example.org 192.0.2.10 10m");
+
+            var overUDP  = await Ask(node, "www.example.org");
+
+            Assert.Multiple(() => {
+                Assert.That(node.TCPSocket,      Is.Null);
+                Assert.That(overUDP.Addresses,   Is.EqualTo(new[] { "192.0.2.10" }));
+            });
+
+        }
+
+        #endregion
+
+        #region (private static) SocketsOnOnePort()
+
+        /// <summary>
+        /// A UDP socket and a listening TCP socket on the same port of the
+        /// loopback address, as ListenDatagram= and ListenStream= of one port
+        /// bind them; tried again where the port was free for UDP and taken
+        /// for TCP.
+        /// </summary>
+        private static (Socket UDP, Socket TCP) SocketsOnOnePort()
+        {
+
+            for (var attempt = 1; ; attempt++)
+            {
+
+                var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram,  ProtocolType.Udp);
+                var tcp = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+
+                try
+                {
+                    udp.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+                    tcp.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, ((System.Net.IPEndPoint) udp.LocalEndPoint!).Port));
+                    tcp.Listen(10);
+                    return (udp, tcp);
+                }
+                catch (SocketException) when (attempt < 16)
+                {
+                    udp.Dispose();
+                    tcp.Dispose();
+                }
+
+            }
 
         }
 
