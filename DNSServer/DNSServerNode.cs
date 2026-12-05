@@ -46,6 +46,10 @@ using cloud.charging.open.DNSServer.SecureShell;
 // namespace, so Hermod's server goes by another one.
 using HermodDNSServer = org.GraphDefined.Vanaheimr.Hermod.DNS.DNSServer;
 
+// Norn has a SystemdSockets of its own, for its NTS server; the sockets this
+// node is handed are the node's.
+using SystemdSockets  = cloud.charging.open.protocols.WWCP.Node.Systemd.SystemdSockets;
+
 #endregion
 
 namespace cloud.charging.open.DNSServer
