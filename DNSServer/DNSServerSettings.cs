@@ -202,6 +202,63 @@ namespace cloud.charging.open.DNSServer
 
 
     /// <summary>
+    /// DNS Stateful Operations (DSO, RFC 8490) and DNS Push Notifications
+    /// (RFC 8765) settings.
+    /// </summary>
+    /// <param name="Enabled">Whether clients may establish DSO sessions (Opcode 6) over TCP, DoT and DNS-over-SSH.</param>
+    /// <param name="InactivityTimeout">Granted DSO inactivity timeout (RFC 8490 §6.4); null uses 15 seconds, <see cref="Timeout.InfiniteTimeSpan"/> disables it.</param>
+    /// <param name="KeepaliveInterval">Granted DSO keepalive interval (RFC 8490 §6.5, at least 10 seconds); null uses 1 hour, <see cref="Timeout.InfiniteTimeSpan"/> disables it.</param>
+    /// <param name="Push">Whether RFC 8765 DNS Push Notifications (SUBSCRIBE/PUSH/UNSUBSCRIBE) are served on established DSO sessions.</param>
+    /// <param name="PushOverTCP">Whether DNS Push is also permitted over unencrypted TCP (RFC 8765 §5 requires TLS/SSH by default; useful for local test networks).</param>
+    /// <param name="PushProxy">Whether names outside local zones and records are watched upstream via a shared <see cref="DNSPushProxy"/>.</param>
+    /// <param name="MaxSubscriptionsPerClient">Maximum simultaneous push subscriptions per client identity (or per session); 0 or null for unlimited.</param>
+    /// <param name="MaxQueuedChanges">Maximum queued record changes per session before a stalled subscriber is aborted.</param>
+    public sealed record DNSDSOSettings(Boolean    Enabled                    = true,
+                                        TimeSpan?  InactivityTimeout          = null,
+                                        TimeSpan?  KeepaliveInterval          = null,
+                                        Boolean    Push                       = true,
+                                        Boolean    PushOverTCP                = false,
+                                        Boolean    PushProxy                  = false,
+                                        Int32?     MaxSubscriptionsPerClient  = 100,
+                                        Int32      MaxQueuedChanges           = 10_000)
+    {
+
+        public static readonly TimeSpan  DefaultInactivityTimeout  = TimeSpan.FromSeconds(15);
+        public static readonly TimeSpan  DefaultKeepaliveInterval  = TimeSpan.FromHours(1);
+
+        public static DNSDSOSettings Default { get; } = new ();
+
+        public TimeSpan  EffectiveInactivityTimeout
+            => InactivityTimeout ?? DefaultInactivityTimeout;
+
+        public TimeSpan  EffectiveKeepaliveInterval
+            => KeepaliveInterval ?? DefaultKeepaliveInterval;
+
+        public Int32?    EffectiveMaxSubscriptionsPerClient
+            => MaxSubscriptionsPerClient is > 0 ? MaxSubscriptionsPerClient : null;
+
+        private static Object TimeoutJSON(TimeSpan Value)
+            => Value == Timeout.InfiniteTimeSpan
+                   ? "infinite"
+                   : (Int64) Value.TotalSeconds;
+
+        public JObject ToJSON()
+
+            => new (
+                   new JProperty("enabled",                    Enabled),
+                   new JProperty("inactivityTimeout",          TimeoutJSON(EffectiveInactivityTimeout)),
+                   new JProperty("keepaliveInterval",          TimeoutJSON(EffectiveKeepaliveInterval)),
+                   new JProperty("push",                       Push),
+                   new JProperty("pushOverTCP",                PushOverTCP),
+                   new JProperty("pushProxy",                  PushProxy),
+                   new JProperty("maxSubscriptionsPerClient",  EffectiveMaxSubscriptionsPerClient ?? 0),
+                   new JProperty("maxQueuedChanges",           MaxQueuedChanges)
+               );
+
+    }
+
+
+    /// <summary>
     /// What the "dnsServer" section of the configuration file says: where the
     /// name server listens, over which transports, whether names outside its
     /// zones are forwarded upstream, and the resource records it answers with.
@@ -266,7 +323,7 @@ namespace cloud.charging.open.DNSServer
         /// </summary>
         private static readonly String[]  KnownKeys = [
             "listen", "port", "udp", "tcp", "defaultTTL", "serveLinkLocal",
-            "forward", "dot", "doh", "rateLimit", "records", "zones", "ssh", "tsigKeys"
+            "forward", "dot", "doh", "rateLimit", "dso", "records", "zones", "ssh", "tsigKeys"
         ];
 
         #endregion
@@ -324,6 +381,11 @@ namespace cloud.charging.open.DNSServer
         /// UDP Response Rate Limiting (RRL) and TCP/DoT concurrency limits.
         /// </summary>
         public DNSRateLimitSettings           RateLimit       { get; init; } = DNSRateLimitSettings.Default;
+
+        /// <summary>
+        /// DNS Stateful Operations (RFC 8490) and DNS Push Notifications (RFC 8765).
+        /// </summary>
+        public DNSDSOSettings                 DSO             { get; init; } = DNSDSOSettings.Default;
 
         /// <summary>
         /// The resource records answered with, as zone-file lines.
@@ -538,6 +600,20 @@ namespace cloud.charging.open.DNSServer
                     return false;
 
                 settings = settings with { RateLimit = rateLimit };
+
+            }
+
+            #endregion
+
+            #region dso
+
+            if (json["dso"] is JToken dsoToken && dsoToken.Type != JTokenType.Null)
+            {
+
+                if (!TryParseDSO(dsoToken, out var dso, out Error))
+                    return false;
+
+                settings = settings with { DSO = dso };
 
             }
 
@@ -882,6 +958,174 @@ namespace cloud.charging.open.DNSServer
 
             RateLimit = current;
             return true;
+
+        }
+
+        public static Boolean TryParseDSO(JToken?                                   JSON,
+                                          [NotNullWhen(true)]  out DNSDSOSettings?  DSO,
+                                          [NotNullWhen(false)] out String?          Error)
+        {
+
+            DSO   = null;
+            Error = null;
+
+            var where = $"\"dso\" of the \"{SectionName}\" section";
+
+            if (JSON is JValue { Type: JTokenType.Boolean } boolean)
+            {
+                DSO = DNSDSOSettings.Default with { Enabled = boolean.Value<Boolean>() };
+                return true;
+            }
+
+            if (JSON is not JObject json)
+            {
+                Error = $"{where} is no JSON object.";
+                return false;
+            }
+
+            if (!OnlyThese(json, where, [ "enabled", "inactivityTimeout", "keepaliveInterval", "push", "pushOverTCP", "pushProxy", "maxSubscriptionsPerClient", "maxQueuedChanges" ], out Error))
+                return false;
+
+            var current = DNSDSOSettings.Default;
+
+            if (json["enabled"] is JToken enabledToken && enabledToken.Type != JTokenType.Null)
+            {
+                if (enabledToken.Type != JTokenType.Boolean)
+                {
+                    Error = $"\"dso\".\"enabled\" of the \"{SectionName}\" section is neither true nor false: '{enabledToken}'.";
+                    return false;
+                }
+                current = current with { Enabled = enabledToken.Value<Boolean>() };
+            }
+
+            if (json["inactivityTimeout"] is JToken inactivityToken && inactivityToken.Type != JTokenType.Null)
+            {
+                if (!TryParseDSOTimeout(inactivityToken, AllowZero: true, MinimumSeconds: 0, out var inactivity))
+                {
+                    Error = $"\"dso\".\"inactivityTimeout\" of the \"{SectionName}\" section is no non-negative duration (e.g. 15, \"15s\", or \"infinite\"): '{inactivityToken}'.";
+                    return false;
+                }
+                current = current with { InactivityTimeout = inactivity };
+            }
+
+            if (json["keepaliveInterval"] is JToken keepaliveToken && keepaliveToken.Type != JTokenType.Null)
+            {
+                if (!TryParseDSOTimeout(keepaliveToken, AllowZero: false, MinimumSeconds: 10, out var keepalive))
+                {
+                    Error = $"\"dso\".\"keepaliveInterval\" of the \"{SectionName}\" section must be at least 10 seconds (RFC 8490 §6.5.2) or \"infinite\": '{keepaliveToken}'.";
+                    return false;
+                }
+                current = current with { KeepaliveInterval = keepalive };
+            }
+
+            if (json["push"] is JToken pushToken && pushToken.Type != JTokenType.Null)
+            {
+                if (pushToken.Type != JTokenType.Boolean)
+                {
+                    Error = $"\"dso\".\"push\" of the \"{SectionName}\" section is neither true nor false: '{pushToken}'.";
+                    return false;
+                }
+                current = current with { Push = pushToken.Value<Boolean>() };
+            }
+
+            if (json["pushOverTCP"] is JToken pushTcpToken && pushTcpToken.Type != JTokenType.Null)
+            {
+                if (pushTcpToken.Type != JTokenType.Boolean)
+                {
+                    Error = $"\"dso\".\"pushOverTCP\" of the \"{SectionName}\" section is neither true nor false: '{pushTcpToken}'.";
+                    return false;
+                }
+                current = current with { PushOverTCP = pushTcpToken.Value<Boolean>() };
+            }
+
+            if (json["pushProxy"] is JToken pushProxyToken && pushProxyToken.Type != JTokenType.Null)
+            {
+                if (pushProxyToken.Type != JTokenType.Boolean)
+                {
+                    Error = $"\"dso\".\"pushProxy\" of the \"{SectionName}\" section is neither true nor false: '{pushProxyToken}'.";
+                    return false;
+                }
+                current = current with { PushProxy = pushProxyToken.Value<Boolean>() };
+            }
+
+            if (json["maxSubscriptionsPerClient"] is JToken maxSubsToken)
+            {
+                if (maxSubsToken.Type == JTokenType.Null)
+                    current = current with { MaxSubscriptionsPerClient = null };
+                else if (maxSubsToken.Type != JTokenType.Integer || maxSubsToken.Value<Int64>() is < 0 or > 100_000)
+                {
+                    Error = $"\"dso\".\"maxSubscriptionsPerClient\" of the \"{SectionName}\" section is no number from 0 to 100000: '{maxSubsToken}'.";
+                    return false;
+                }
+                else
+                {
+                    var val = maxSubsToken.Value<Int32>();
+                    current = current with { MaxSubscriptionsPerClient = val == 0 ? null : val };
+                }
+            }
+
+            if (json["maxQueuedChanges"] is JToken maxQueueToken && maxQueueToken.Type != JTokenType.Null)
+            {
+                if (maxQueueToken.Type != JTokenType.Integer || maxQueueToken.Value<Int64>() is < 1 or > 1_000_000)
+                {
+                    Error = $"\"dso\".\"maxQueuedChanges\" of the \"{SectionName}\" section is no number from 1 to 1000000: '{maxQueueToken}'.";
+                    return false;
+                }
+                current = current with { MaxQueuedChanges = maxQueueToken.Value<Int32>() };
+            }
+
+            DSO = current;
+            return true;
+
+        }
+
+        private static Boolean TryParseDSOTimeout(JToken        Token,
+                                                  Boolean       AllowZero,
+                                                  Int64         MinimumSeconds,
+                                                  out TimeSpan  Result)
+        {
+
+            Result = TimeSpan.Zero;
+
+            if (Token.Type == JTokenType.String)
+            {
+
+                var text = Token.Value<String>()!.Trim();
+
+                if (text.Equals("infinite", StringComparison.OrdinalIgnoreCase) ||
+                    text.Equals("none",     StringComparison.OrdinalIgnoreCase))
+                {
+                    Result = Timeout.InfiniteTimeSpan;
+                    return true;
+                }
+
+                if (!TryParseTTL(text, out var parsed))
+                    return false;
+
+                var secs = (Int64) parsed.TotalSeconds;
+
+                if (secs < MinimumSeconds || (!AllowZero && secs == 0) || secs > 86_400)
+                    return false;
+
+                Result = parsed;
+                return true;
+
+            }
+
+            if (Token.Type == JTokenType.Integer)
+            {
+
+                var secs = Token.Value<Int64>();
+
+                if (secs < MinimumSeconds || (!AllowZero && secs == 0) || secs > 86_400)
+                    return false;
+
+                Result = TimeSpan.FromSeconds(secs);
+                return true;
+
+            }
+
+            return false;
 
         }
 
@@ -1494,6 +1738,7 @@ namespace cloud.charging.open.DNSServer
                    new JProperty("dot",             DoT.ToJSON()),
                    new JProperty("doh",             DoH.ToJSON()),
                    new JProperty("rateLimit",       RateLimit.ToJSON()),
+                   new JProperty("dso",             DSO.ToJSON()),
                    new JProperty("records",         new JArray(Records)),
                    new JProperty("zones",           new JArray(Zones.Select(zone => zone.ToJSON(IncludeSyncedRecords: false)))),
                    new JProperty("ssh",             SSHToJSON()),

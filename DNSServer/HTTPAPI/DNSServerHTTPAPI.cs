@@ -113,6 +113,7 @@ namespace cloud.charging.open.DNSServer
             AddHandler(root + "/forward",            PutForward,    HTTPMethod.PUT);
             AddHandler(root + "/tls",                PutTLS,        HTTPMethod.PUT);
             AddHandler(root + "/rateLimit",          PutRateLimit,  HTTPMethod.PUT);
+            AddHandler(root + "/dso",                PutDSO,        HTTPMethod.PUT);
             AddHandler(root + "/records",            GetRecords,    HTTPMethod.GET);
             AddHandler(root + "/zones",              GetZones,      HTTPMethod.GET);
             AddHandler(root + "/zones",              AddZone,       HTTPMethod.ADD);
@@ -580,6 +581,43 @@ namespace cloud.charging.open.DNSServer
                 return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.InternalServerError, saveError));
 
             return Task.FromResult(JSONResponse(Request, HTTPStatusCode.OK, DNSServer.StatusJSON()));
+
+        }
+
+        /// <summary>
+        /// DNS Stateful Operations (RFC 8490) and DNS Push Notifications
+        /// (RFC 8765) settings updated at runtime.
+        /// </summary>
+        private async Task<HTTPResponse> PutDSO(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(DNSServerAccess.NameServer), true, out var user, out var refused))
+                return refused;
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return badRequest;
+
+            if (UnknownKeyOf(json, "enabled", "inactivityTimeout", "keepaliveInterval", "push", "pushOverTCP", "pushProxy", "maxSubscriptionsPerClient", "maxQueuedChanges") is String unknownKey)
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                 $"\"{unknownKey}\" is no key of /v1/dnsServer/dso.");
+
+            if (json.Count == 0)
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, "Nothing to change.");
+
+            var merged = DNSServer.Settings.DSO.ToJSON();
+
+            foreach (var property in json.Properties())
+                merged[property.Name] = property.Value;
+
+            if (!DNSServerSettings.TryParseDSO(merged, out var parsed, out var parseError))
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, parseError);
+
+            var (changed, error) = await DNSServer.TrySetDSOAsync(parsed, user.Id.ToString()).ConfigureAwait(false);
+
+            if (!changed)
+                return ErrorJSON(Request, HTTPStatusCode.InternalServerError, error ?? "Could not update DSO settings.");
+
+            return JSONResponse(Request, HTTPStatusCode.OK, DNSServer.StatusJSON());
 
         }
 

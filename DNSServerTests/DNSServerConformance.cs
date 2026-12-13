@@ -733,6 +733,47 @@ namespace cloud.charging.open.DNSServer.Tests
 
         #endregion
 
+        #region DSOAndDNSPushAreManagedOverTheJSONAPI()
+
+        [Test]
+        public async Task DSOAndDNSPushAreManagedOverTheJSONAPI()
+        {
+
+            using var http = await SignedIn();
+
+            var (updated, body) = await Send(http, HttpMethod.Put, "api/v1/dnsServer/dso",
+                                             new JObject(new JProperty("enabled",                   true),
+                                                         new JProperty("inactivityTimeout",         "30s"),
+                                                         new JProperty("keepaliveInterval",         "15m"),
+                                                         new JProperty("push",                      true),
+                                                         new JProperty("pushOverTCP",               true),
+                                                         new JProperty("pushProxy",                 false),
+                                                         new JProperty("maxSubscriptionsPerClient", 25),
+                                                         new JProperty("maxQueuedChanges",          2000)));
+
+            // RFC 8490 §6.5.2 forbids a keepalive interval below 10 seconds.
+            var (refused, why) = await Send(http, HttpMethod.Put, "api/v1/dnsServer/dso",
+                                            new JObject(new JProperty("enabled",           true),
+                                                        new JProperty("keepaliveInterval", "5s")));
+
+            Assert.Multiple(() => {
+                Assert.That(updated,                                                                Is.EqualTo(HttpStatusCode.OK), body.ToString());
+                Assert.That(body["dso"]!["enabled"]!.Value<Boolean>(),                              Is.True);
+                Assert.That(body["dso"]!["inactivityTimeout"]!.Value<Int64>(),                      Is.EqualTo(30));
+                Assert.That(body["dso"]!["keepaliveInterval"]!.Value<Int64>(),                      Is.EqualTo(900));
+                Assert.That(body["dso"]!["push"]!.Value<Boolean>(),                                 Is.True);
+                Assert.That(body["dso"]!["pushOverTCP"]!.Value<Boolean>(),                          Is.True);
+                Assert.That(body["dso"]!["maxSubscriptionsPerClient"]!.Value<Int32>(),              Is.EqualTo(25));
+                Assert.That(body["dso"]!["maxQueuedChanges"]!.Value<Int32>(),                       Is.EqualTo(2000));
+                Assert.That(body["metrics"]!["dso"],                                                Is.Not.Null);
+                Assert.That(refused,                                                                Is.EqualTo(HttpStatusCode.BadRequest), why.ToString());
+                Assert.That(why["error"]!.Value<String>(),                                          Does.Contain("keepaliveInterval"));
+            });
+
+        }
+
+        #endregion
+
     }
 
 }

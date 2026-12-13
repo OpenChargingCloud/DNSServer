@@ -10,8 +10,10 @@ secondary zones over TCP (SOA check + single- or multi-message AXFR, with
 optional TSIG and incoming NOTIFY) and serving primary and secondary zones to
 downstream secondaries (single- and multi-message AXFR and IXFR, with RFC 8945
 § 5.3.1 chained TSIG and NOTIFY), with runtime-editable SOA parameters,
-per-prefix UDP Response Rate Limiting (RRL), TCP/DoT stream concurrency limits
-and detailed per-transport/qtype/rcode metrics - optionally forwarding names
+per-prefix UDP Response Rate Limiting (RRL), TCP/DoT stream concurrency limits,
+DNS Stateful Operations (DSO, RFC 8490) with DNS Push Notifications (RFC 8765)
+and optional upstream push proxy, and detailed per-transport/qtype/rcode/DSO
+metrics - optionally forwarding names
 outside local zones and records to the node's own upstream DNS client
 (split-horizon DNS), and over SSH, as the subsystem
 `dns@open.charging.cloud` of the node's SSH server, to the DNS clients of the

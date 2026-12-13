@@ -57,7 +57,7 @@ namespace cloud.charging.open.DNSServer.CommandLine
         /// </summary>
         public static readonly String CommandName = "dnsServer";
 
-        private static readonly String[] subcommands = [ "forward", "linkLocal", "dot", "doh", "rateLimit", "metrics" ];
+        private static readonly String[] subcommands = [ "forward", "linkLocal", "dot", "doh", "rateLimit", "dso", "metrics" ];
 
         #endregion
 
@@ -139,8 +139,47 @@ namespace cloud.charging.open.DNSServer.CommandLine
                     $"rate limit      {(node.Settings.RateLimit.Enabled
                                             ? $"{node.Settings.RateLimit.ResponsesPerSecond}/s per /{node.Settings.RateLimit.IPv4PrefixLength} or /{node.Settings.RateLimit.IPv6PrefixLength} UDP prefix (slip {node.Settings.RateLimit.Slip})"
                                             : "UDP RRL off")}, max TCP/DoT {(node.Settings.RateLimit.MaxTCPConnections == 0 ? "unlimited" : node.Settings.RateLimit.MaxTCPConnections)}",
+                    $"DSO / Push      {(node.Settings.DSO.Enabled
+                                            ? $"enabled (inactivity {FormatDSOTimeout(node.Settings.DSO.EffectiveInactivityTimeout)}, keepalive {FormatDSOTimeout(node.Settings.DSO.EffectiveKeepaliveInterval)}), " +
+                                              $"DNS Push {(node.Settings.DSO.Push ? $"on ({(node.Settings.DSO.PushOverTCP ? "DoT/SSH/TCP" : "DoT/SSH")}{(node.Settings.DSO.PushProxy ? ", proxy on" : "")})" : "off")}, " +
+                                              $"{node.Server.ActiveDSOSessions} session(s), {node.Server.ActiveDNSPushSubscriptions} subscription(s) - see '{CommandName} dso'"
+                                            : "switched off")}",
                     $"answered        {node.ResponsesSent} response(s) to {node.RequestsReceived} request(s) - '{CommandName} metrics' shows details"
                 ];
+
+            }
+
+            if (Arguments.Length == 2 && Arguments[1].Equals("dso", StringComparison.OrdinalIgnoreCase))
+            {
+
+                if (!cli.MayDo(Permission.Read(DNSServerAccess.NameServer), CommandName, out var refused))
+                    return [ refused ];
+
+                var dso  = node.Settings.DSO;
+                var subs = node.ActivePushSubscriptions;
+                var ups  = node.ServerPushProxy?.Upstreams ?? [];
+
+                var lines = new List<String> {
+                    $"DSO (RFC 8490)    {(dso.Enabled ? "enabled" : "disabled")} (inactivity {FormatDSOTimeout(dso.EffectiveInactivityTimeout)}, keepalive {FormatDSOTimeout(dso.EffectiveKeepaliveInterval)})",
+                    $"DNS Push (8765)   {(dso.Enabled && dso.Push ? "enabled" : "disabled")} (plain TCP: {(dso.PushOverTCP ? "allowed" : "refused")}, upstream proxy: {(dso.PushProxy ? "on" : "off")}, max/client: {(dso.EffectiveMaxSubscriptionsPerClient?.ToString() ?? "unlimited")}, max queue: {dso.MaxQueuedChanges})",
+                    $"active            {node.Server.ActiveDSOSessions} DSO session(s), {node.Server.ActiveDNSPushSubscriptions} push subscription(s), {ups.Count} upstream watch(es)"
+                };
+
+                if (subs.Count > 0)
+                {
+                    lines.Add("subscriptions:");
+                    foreach (var (info, since) in subs)
+                        lines.Add($"    {info.ClientIdentity ?? info.RemoteSocket.ToString()} -> {info.Name.FullName} {org.GraphDefined.Vanaheimr.Hermod.DNS.ADNSResourceRecord.TypeName(info.Type)} {info.Class} (since {since.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC)");
+                }
+
+                if (ups.Count > 0)
+                {
+                    lines.Add("upstream watches:");
+                    foreach (var up in ups)
+                        lines.Add($"    {up.Name.FullName} {org.GraphDefined.Vanaheimr.Hermod.DNS.ADNSResourceRecord.TypeName(up.Type)}: {up.Subscribers} subscriber(s), {up.Mode}");
+                }
+
+                return [ .. lines ];
 
             }
 
@@ -150,12 +189,16 @@ namespace cloud.charging.open.DNSServer.CommandLine
                 if (!cli.MayDo(Permission.Read(DNSServerAccess.NameServer), CommandName, out var refused))
                     return [ refused ];
 
-                var metrics      = node.Metrics.ToJSON(node.Server.ActiveStreamConnections);
+                var metrics      = node.Metrics.ToJSON(node.Server.ActiveStreamConnections,
+                                                       node.Server.ActiveDSOSessions,
+                                                       node.Server.ActiveDNSPushSubscriptions,
+                                                       node.ServerPushProxy?.Names ?? 0);
                 var byTransport  = (Newtonsoft.Json.Linq.JObject) metrics["byTransport"]!;
                 var byType       = (Newtonsoft.Json.Linq.JObject) metrics["byQueryType"]!;
                 var byCode       = (Newtonsoft.Json.Linq.JObject) metrics["byResponseCode"]!;
                 var answering    = (Newtonsoft.Json.Linq.JObject) metrics["answering"]!;
                 var rl           = (Newtonsoft.Json.Linq.JObject) metrics["rateLimit"]!;
+                var dsoMetrics   = (Newtonsoft.Json.Linq.JObject) metrics["dso"]!;
 
                 String TransportLine(String Key, String Label)
                     => $"{Label,-8} {byTransport[Key]?["requests"]} request(s), {byTransport[Key]?["responses"]} response(s)";
@@ -166,7 +209,8 @@ namespace cloud.charging.open.DNSServer.CommandLine
                     $"query types     {(byType.Properties().Any() ? String.Join(", ", byType.Properties().Select(p => $"{p.Name}: {p.Value}")) : "none yet")}",
                     $"response codes  {(byCode.Properties().Any() ? String.Join(", ", byCode.Properties().Select(p => $"{p.Name}: {p.Value}")) : "none yet")}",
                     $"answering       authoritative {answering["authoritative"]}, forwarded {answering["forwarded"]} (failures {answering["forwardFailures"]}), NODATA {answering["noData"]}, truncated {answering["truncated"]}, transfers {answering["transfers"]}, NOTIFY {answering["notifiesReceived"]}",
-                    $"rate limiting   UDP dropped {rl["dropped"]}, UDP slipped {rl["slipped"]}, TCP rejected {rl["tcpRejected"]}, active TCP/DoT streams {rl["activeTCPConnections"]}"
+                    $"rate limiting   UDP dropped {rl["dropped"]}, UDP slipped {rl["slipped"]}, TCP rejected {rl["tcpRejected"]}, active TCP/DoT streams {rl["activeTCPConnections"]}",
+                    $"DSO / Push      active sessions {dsoMetrics["activeSessions"]}, active subscriptions {dsoMetrics["activeSubscriptions"]}, accepted {dsoMetrics["subscribesAccepted"]}, refused {dsoMetrics["subscribesRefused"]}, ended {dsoMetrics["subscriptionsEnded"]}, upstream watches {dsoMetrics["proxyUpstreams"]}"
                 ];
 
             }
@@ -367,6 +411,93 @@ namespace cloud.charging.open.DNSServer.CommandLine
 
                 }
 
+                case "dso":
+                {
+
+                    var merged = node.Settings.DSO.ToJSON();
+                    merged["enabled"] = on;
+
+                    for (var i = 3; i < Arguments.Length; i++)
+                    {
+
+                        var token       = Arguments[i];
+                        var eq          = token.IndexOf('=');
+                        var head        = (eq > 0 ? token[..eq] : token).ToLowerInvariant();
+                        var inlineValue = eq > 0 ? token[(eq + 1)..] : null;
+                        var raw         = inlineValue ?? (i + 1 < Arguments.Length ? Arguments[++i] : "");
+
+                        Boolean TryOnOff(String Value, out Boolean Flag)
+                        {
+                            if (Value.Equals("on", StringComparison.OrdinalIgnoreCase) || Value.Equals("true", StringComparison.OrdinalIgnoreCase))
+                            {
+                                Flag = true;
+                                return true;
+                            }
+                            if (Value.Equals("off", StringComparison.OrdinalIgnoreCase) || Value.Equals("false", StringComparison.OrdinalIgnoreCase))
+                            {
+                                Flag = false;
+                                return true;
+                            }
+                            Flag = false;
+                            return false;
+                        }
+
+                        switch (head)
+                        {
+                            case "push":
+                                if (!TryOnOff(raw, out var pushFlag))
+                                    return [ "Expected 'on' or 'off' for 'push'." ];
+                                merged["push"] = pushFlag;
+                                break;
+                            case "tcp" or "pushovertcp":
+                                if (!TryOnOff(raw, out var tcpFlag))
+                                    return [ "Expected 'on' or 'off' for 'tcp'." ];
+                                merged["pushOverTCP"] = tcpFlag;
+                                break;
+                            case "proxy" or "pushproxy":
+                                if (!TryOnOff(raw, out var proxyFlag))
+                                    return [ "Expected 'on' or 'off' for 'proxy'." ];
+                                merged["pushProxy"] = proxyFlag;
+                                break;
+                            case "inactivity" or "inactivitytimeout":
+                                merged["inactivityTimeout"] = raw;
+                                break;
+                            case "keepalive" or "keepaliveinterval":
+                                merged["keepaliveInterval"] = raw;
+                                break;
+                            case "maxsubs" or "maxsubscriptions":
+                                if (!Int32.TryParse(raw, out var maxSubs))
+                                    return [ $"'{raw}' is no valid subscription limit (0..100000)." ];
+                                merged["maxSubscriptionsPerClient"] = maxSubs;
+                                break;
+                            case "maxqueue" or "maxqueuedchanges":
+                                if (!Int32.TryParse(raw, out var maxQueue))
+                                    return [ $"'{raw}' is no valid queue limit (1..1000000)." ];
+                                merged["maxQueuedChanges"] = maxQueue;
+                                break;
+                            default:
+                                return [ $"'{Arguments[i]}' is no DSO parameter: '{CommandName} dso [on|off] [push=on|off] [tcp=on|off] [proxy=on|off] [inactivity=<d>] [keepalive=<d>] [maxSubs=<n>] [maxQueue=<n>]'." ];
+                        }
+
+                    }
+
+                    if (!DNSServerSettings.TryParseDSO(merged, out var parsedDSO, out var parseError))
+                        return [ parseError ];
+
+                    var (changed, saveError) = await node.TrySetDSOAsync(parsedDSO, by).ConfigureAwait(false);
+
+                    if (!changed)
+                        return [ $"Not saved: {saveError}" ];
+
+                    return [
+                        parsedDSO.Enabled
+                            ? $"DNS Stateful Operations (DSO) enabled (inactivity {FormatDSOTimeout(parsedDSO.EffectiveInactivityTimeout)}, keepalive {FormatDSOTimeout(parsedDSO.EffectiveKeepaliveInterval)}), " +
+                              $"DNS Push {(parsedDSO.Push ? $"on ({(parsedDSO.PushOverTCP ? "DoT/SSH/TCP" : "DoT/SSH")}, proxy {(parsedDSO.PushProxy ? "on" : "off")}, max {(parsedDSO.EffectiveMaxSubscriptionsPerClient?.ToString() ?? "unlimited")}/client)" : "off")}."
+                            : "DNS Stateful Operations (DSO) and DNS Push Notifications switched off."
+                    ];
+
+                }
+
                 default:
                     return [ Help() ];
 
@@ -376,12 +507,17 @@ namespace cloud.charging.open.DNSServer.CommandLine
 
         #endregion
 
+        private static String FormatDSOTimeout(TimeSpan Value)
+            => Value == Timeout.InfiniteTimeSpan
+                   ? "infinite"
+                   : $"{(Int64) Value.TotalSeconds} s";
+
         #region Help()
 
         public override String Help()
 
-            => $"{CommandName} [metrics | forward on|off [<timeout>|default] | linkLocal on|off | dot on|off [<port>] [store|<cert>[,<key>]] | doh on|off [<port>] [<path>] [store|<cert>[,<key>]] | rateLimit on|off [<rps>] [slip <n>] [tcp <max>]] - " +
-                "how the name server stands, its metrics, encrypted transports, forwarding and rate limiting";
+            => $"{CommandName} [metrics | dso [on|off ...] | forward on|off [<timeout>|default] | linkLocal on|off | dot on|off [<port>] [store|<cert>[,<key>]] | doh on|off [<port>] [<path>] [store|<cert>[,<key>]] | rateLimit on|off [<rps>] [slip <n>] [tcp <max>]] - " +
+                "how the name server stands, its metrics, DSO/DNS Push, encrypted transports, forwarding and rate limiting";
 
         #endregion
 

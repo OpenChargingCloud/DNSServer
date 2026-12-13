@@ -1,9 +1,9 @@
-import { api, type ForwardChange, type NameServerSettings, type NameServerStatus, type RateLimitChange, type TLSChange } from '../api/client';
+import { api, type DSOChange, type ForwardChange, type NameServerSettings, type NameServerStatus, type RateLimitChange, type TLSChange } from '../api/client';
 import { auth } from '../auth';
 import { toURL } from '@node/basePath';
 import type { Page } from '@node/router';
 import { mayButNot, reloadButton, shell } from '@node/shell';
-import { errorMessage, field, isChecked, numberField, whileSaving } from '@node/ui';
+import { errorMessage, field, formatSince, formatTimestamp, isChecked, numberField, whileSaving } from '@node/ui';
 import { anyFormTypedSinceDrawn, unsaved } from '@node/unsaved';
 import { html, nothing, render, type TemplateResult } from '@node/view';
 
@@ -54,6 +54,7 @@ export const nameServerPage: Page = {
                 <div class="cards stacked">
                     ${listenersCard(status, settings)}
                     ${encryptedDNSCard(status, settings)}
+                    ${dsoCard(status, settings)}
                     ${forwardingCard(status, settings)}
                     ${rateLimitCard(status, settings)}
                     ${recordsCard(status, settings)}
@@ -100,6 +101,7 @@ export const nameServerPage: Page = {
                         <div class="kv"><span class="k">SSH</span>        <span class="v" id="over-ssh">${Status.ssh.served
                                                                                                               ? `${Status.ssh.url ?? ''}, ${Status.ssh.clients} DNS client${Status.ssh.clients === 1 ? '' : 's'}`
                                                                                                               : Status.ssh.enabled ? 'switched on, but the SSH server is off' : 'switched off'}</span></div>
+                        <div class="kv"><span class="k">DSO / Push</span> <span class="v" id="over-dso">${dsoSummaryWords(Status)}</span></div>
                         <div class="kv"><span class="k">Forwarding</span> <span class="v" id="forwarding-state">${fwd?.enabled
                                                                                                                       ? `enabled${fwd.timeout !== null ? ` (timeout ${fwd.timeout} s)` : ''} - unheld names asked upstream`
                                                                                                                       : 'switched off - authoritative only'}</span></div>
@@ -181,6 +183,118 @@ export const nameServerPage: Page = {
                         </div>
 
                     </form>
+
+                </section>
+            `;
+
+        }
+
+
+        function dsoCard(Status: NameServerStatus, Settings: NameServerSettings): TemplateResult {
+
+            const dso       = Status.dso ?? Settings.dso;
+            const enabled   = dso?.enabled                   ?? true;
+            const push      = dso?.push                      ?? true;
+            const overTcp   = dso?.pushOverTCP               ?? false;
+            const proxy     = dso?.pushProxy                 ?? false;
+            const inact     = dso?.inactivityTimeout         ?? 15;
+            const keepalive = dso?.keepaliveInterval         ?? 3600;
+            const maxSubs   = dso?.maxSubscriptionsPerClient ?? 100;
+            const subs      = Status.dso?.subscriptions      ?? [];
+            const upstreams = Status.dso?.proxyUpstreams     ?? [];
+
+            return html`
+                <section class="card" id="dso-card">
+
+                    <h2><i class="fa-solid fa-bolt"></i> DNS Stateful Operations &amp; DNS Push (RFC 8490 / 8765)</h2>
+
+                    <form id="dso" class="form-stack" @submit=${onSaveDSO}>
+
+                        <label class="checkbox">
+                            <input type="checkbox" name="dsoEnabled" ?checked=${enabled} ?disabled=${!mayChange} />
+                            Enable DNS Stateful Operations (DSO, RFC 8490) on TCP, DoT and DNS-over-SSH
+                        </label>
+
+                        <label class="checkbox">
+                            <input type="checkbox" name="dsoPush" ?checked=${push} ?disabled=${!mayChange} />
+                            Serve DNS Push Notifications (RFC 8765 SUBSCRIBE/PUSH/UNSUBSCRIBE)
+                        </label>
+
+                        <label class="checkbox">
+                            <input type="checkbox" name="dsoPushOverTCP" ?checked=${overTcp} ?disabled=${!mayChange} />
+                            Also allow DNS Push over plain TCP (RFC 8765 §5 test/local-network override)
+                        </label>
+
+                        <label class="checkbox">
+                            <input type="checkbox" name="dsoPushProxy" ?checked=${proxy} ?disabled=${!mayChange} />
+                            Proxy DNS Push subscriptions for external names via the node's upstream DNS client
+                        </label>
+
+                        <label>Inactivity timeout (seconds, or <code>infinite</code>)
+                            <input type="text" name="dsoInactivityTimeout" autocomplete="off" spellcheck="false"
+                                   placeholder="15" .value=${String(inact)} ?disabled=${!mayChange} />
+                        </label>
+
+                        <label>Keepalive interval (seconds, at least 10, or <code>infinite</code>)
+                            <input type="text" name="dsoKeepaliveInterval" autocomplete="off" spellcheck="false"
+                                   placeholder="3600" .value=${String(keepalive)} ?disabled=${!mayChange} />
+                        </label>
+
+                        <label>Max subscriptions per client
+                            <input type="number" name="dsoMaxSubscriptions" min="0" max="100000" step="1"
+                                   .value=${String(maxSubs)} ?disabled=${!mayChange} />
+                            <span class="hint"><code>0</code> leaves subscriptions per client unbounded. Saving sends a graceful Retry Delay (RFC 8490 §6.6.1) to active DSO sessions.</span>
+                        </label>
+
+                        <div class="form-actions">
+                            <button type="submit" class="btn primary" ?disabled=${!mayChange}>Save DSO &amp; Push</button>
+                            <span id="dso-note"  class="form-notice" role="status"></span>
+                            <span id="dso-error" class="form-error"  role="alert"></span>
+                        </div>
+
+                    </form>
+
+                    ${subs.length === 0 ? nothing : html`
+                        <h3>Active DNS Push subscriptions (${subs.length})</h3>
+                        <div class="table-scroll">
+                            <table class="records" id="dso-subscriptions">
+                                <thead>
+                                    <tr><th>Client</th><th>Name</th><th>Type</th><th>Since</th></tr>
+                                </thead>
+                                <tbody>
+                                    ${subs.map(sub => html`
+                                        <tr>
+                                            <td>${sub.client ?? sub.remote}</td>
+                                            <td>${sub.name}</td>
+                                            <td><span class="chip">${sub.type}</span></td>
+                                            <td>${formatTimestamp(sub.since)} (${formatSince(sub.since)})</td>
+                                        </tr>
+                                    `)}
+                                </tbody>
+                            </table>
+                        </div>
+                    `}
+
+                    ${upstreams.length === 0 ? nothing : html`
+                        <h3>Upstream DNS Push proxy watches (${upstreams.length})</h3>
+                        <div class="table-scroll">
+                            <table class="records" id="dso-proxy-upstreams">
+                                <thead>
+                                    <tr><th>Name</th><th>Type</th><th>Mode</th><th>Subscribers</th></tr>
+                                </thead>
+                                <tbody>
+                                    ${upstreams.map(up => html`
+                                        <tr>
+                                            <td>${up.name}</td>
+                                            <td><span class="chip">${up.type}</span></td>
+                                            <td>${up.mode}</td>
+                                            <td>${up.subscribers}</td>
+                                        </tr>
+                                    `)}
+                                </tbody>
+                            </table>
+                        </div>
+                    `}
 
                 </section>
             `;
@@ -360,8 +474,36 @@ export const nameServerPage: Page = {
         }
 
 
+        function onSaveDSO(event: SubmitEvent): void {
+
+            event.preventDefault();
+
+            const form      = event.currentTarget as HTMLFormElement;
+            const enabled   = isChecked(form, 'dsoEnabled');
+            const push      = isChecked(form, 'dsoPush');
+            const overTcp   = isChecked(form, 'dsoPushOverTCP');
+            const proxy     = isChecked(form, 'dsoPushProxy');
+            const inactText = field(form, 'dsoInactivityTimeout');
+            const keepText  = field(form, 'dsoKeepaliveInterval');
+            const maxSubs   = numberField(form, 'dsoMaxSubscriptions');
+
+            const change: DSOChange = {
+                enabled,
+                push,
+                pushOverTCP: overTcp,
+                pushProxy:   proxy,
+                ...(inactText.length > 0 ? { inactivityTimeout: inactText } : {}),
+                ...(keepText.length  > 0 ? { keepaliveInterval: keepText  } : {}),
+                ...(Number.isNaN(maxSubs) ? {} : { maxSubscriptionsPerClient: maxSubs })
+            };
+
+            void saveStatus(() => api.dnsServer.setDSO(change), '#dso');
+
+        }
+
+
         async function saveStatus(Send: () => Promise<NameServerStatus>,
-                                  From: '#encrypted-dns' | '#forwarding' | '#rate-limit'): Promise<void> {
+                                  From: '#encrypted-dns' | '#forwarding' | '#rate-limit' | '#dso'): Promise<void> {
 
             const note  = content.querySelector<HTMLElement>(`${From}-note`);
             const error = content.querySelector<HTMLElement>(`${From}-error`);
@@ -449,6 +591,9 @@ export const nameServerPage: Page = {
                             <div class="kv"><span class="k">Response codes</span> <span class="v" id="metrics-rcodes">${rcodes.length > 0 ? rcodes.map(([ k, v ]) => `${k}: ${v}`).join(', ') : 'none yet'}</span></div>
                             <div class="kv"><span class="k">Answering</span>      <span class="v" id="metrics-answering">authoritative ${m.answering.authoritative}, forwarded ${m.answering.forwarded}${m.answering.forwardFailures > 0 ? ` (${m.answering.forwardFailures} failed)` : ''}, NODATA ${m.answering.noData}, truncated ${m.answering.truncated}, transfers ${m.answering.transfers}, NOTIFY ${m.answering.notifiesReceived}</span></div>
                             <div class="kv"><span class="k">Rate limiting</span>  <span class="v" id="metrics-ratelimit">UDP dropped ${m.rateLimit.dropped}, slipped ${m.rateLimit.slipped}, TCP rejected ${m.rateLimit.tcpRejected}, active TCP/DoT streams ${m.rateLimit.activeTCPConnections}</span></div>
+                            ${m.dso === undefined ? nothing : html`
+                                <div class="kv"><span class="k">DSO / Push</span> <span class="v" id="metrics-dso">sessions ${m.dso.activeSessions}, active subscriptions ${m.dso.activeSubscriptions}, accepted ${m.dso.subscribesAccepted}, refused ${m.dso.subscribesRefused}, ended ${m.dso.subscriptionsEnded}, proxy watches ${m.dso.proxyUpstreams}</span></div>
+                            `}
                         `}
                     </div>
 
@@ -496,6 +641,25 @@ export const nameServerPage: Page = {
     }
 
 };
+
+
+function dsoSummaryWords(Status: NameServerStatus): string {
+
+    const dso = Status.dso;
+
+    if (dso === undefined)
+        return 'enabled (RFC 8490 / 8765)';
+
+    if (!dso.enabled)
+        return 'switched off';
+
+    const pushState = dso.push
+                          ? `DNS Push on (${dso.pushOverTCP ? 'DoT/SSH/TCP' : 'DoT/SSH'}${dso.pushProxy ? ', proxy on' : ''})`
+                          : 'DNS Push off';
+
+    return `${pushState}, ${dso.activeSessions} session${dso.activeSessions === 1 ? '' : 's'}, ${dso.activeSubscriptions} subscription${dso.activeSubscriptions === 1 ? '' : 's'}`;
+
+}
 
 
 function listenWords(Status: NameServerStatus): string {

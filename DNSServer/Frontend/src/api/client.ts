@@ -79,6 +79,46 @@ export interface RateLimitSettings {
     maxTCPConnections:   number;
 }
 
+/** DNS Stateful Operations (RFC 8490) and DNS Push Notifications (RFC 8765) settings. */
+export interface DSOSettings {
+    enabled:                    boolean;
+    inactivityTimeout:          number | 'infinite';
+    keepaliveInterval:          number | 'infinite';
+    push:                       boolean;
+    pushOverTCP:                boolean;
+    pushProxy:                  boolean;
+    maxSubscriptionsPerClient:  number;
+    maxQueuedChanges:           number;
+}
+
+/** One active DNS Push subscription reported by GET /dnsServer. */
+export interface DSOSubscription {
+    client:  string | null;
+    remote:  string;
+    name:    string;
+    type:    string;
+    class:   string;
+    since:   string;
+}
+
+/** One upstream name/type currently watched by the DNS Push proxy. */
+export interface DSOProxyUpstream {
+    name:         string;
+    type:         string;
+    subscribers:  number;
+    mode:         string;
+    nameServer:   string | null;
+    lastChange:   string | null;
+}
+
+/** Live DSO & DNS Push status reported by GET /dnsServer. */
+export interface DSOStatus extends DSOSettings {
+    activeSessions:       number;
+    activeSubscriptions:  number;
+    subscriptions:        DSOSubscription[];
+    proxyUpstreams:       DSOProxyUpstream[];
+}
+
 /** Transport request/response counter pair. */
 export interface TransportCounts {
     requests:   number;
@@ -110,6 +150,14 @@ export interface DNSMetrics {
         slipped:               number;
         tcpRejected:           number;
         activeTCPConnections:  number;
+    };
+    dso?: {
+        activeSessions:        number;
+        activeSubscriptions:   number;
+        subscribesAccepted:    number;
+        subscribesRefused:     number;
+        subscriptionsEnded:    number;
+        proxyUpstreams:        number;
     };
 }
 
@@ -144,6 +192,7 @@ export interface NameServerStatus {
     requestsReceived:   number;
     responsesSent:      number;
     rateLimit?:         RateLimitSettings;
+    dso?:               DSOStatus;
     metrics?:           DNSMetrics;
     /** DNS over SSH: whether it is switched on and served, where, and how many DNS clients there are. */
     ssh:                { enabled: boolean; served: boolean; subsystem: string; url: string | null; hostKey: string | null; clients: number };
@@ -168,6 +217,7 @@ export interface NameServerSettings {
     dot?:             { enabled: boolean; port: number; certificate: string | { fullchain: string; privateKey?: string | null } };
     doh?:             { enabled: boolean; port: number; path: string; http2: boolean; http1Port?: number; certificate: string | { fullchain: string; privateKey?: string | null } };
     rateLimit?:       RateLimitSettings;
+    dso?:             DSOSettings;
     /** The records, as zone-file lines. */
     records:          string[];
     /** The zones it is authoritative for. */
@@ -519,6 +569,18 @@ export interface TLSChange {
 /** What a change of UDP RRL and TCP stream concurrency sends: PUT /dnsServer/rateLimit. */
 export type RateLimitChange = Partial<RateLimitSettings>;
 
+/** What a change of DSO & DNS Push sends: PUT /dnsServer/dso. */
+export interface DSOChange {
+    enabled?:                    boolean;
+    inactivityTimeout?:          number | string;
+    keepaliveInterval?:          number | string;
+    push?:                       boolean;
+    pushOverTCP?:                boolean;
+    pushProxy?:                  boolean;
+    maxSubscriptionsPerClient?:  number;
+    maxQueuedChanges?:           number;
+}
+
 
 /** How the DNS server is asked: the routes every node has, typed with the server's own of them, and the name server. */
 export const api = {
@@ -531,6 +593,7 @@ export const api = {
         setForward:    (change: ForwardChange)        => request<NameServerStatus>   ('PUT',    '/dnsServer/forward', change),
         setTLS:        (change: TLSChange)            => request<NameServerStatus>   ('PUT',    '/dnsServer/tls', change),
         setRateLimit:  (change: RateLimitChange)      => request<NameServerStatus>   ('PUT',    '/dnsServer/rateLimit', change),
+        setDSO:        (change: DSOChange)            => request<NameServerStatus>   ('PUT',    '/dnsServer/dso', change),
         records:       ()                             => request<ResourceRecord[]>   ('GET',    '/dnsServer/records'),
         add:           (type: ChangeableType, record: NewRecord)      => request<RecordsChanged>  ('ADD',    `/dnsServer/records/${type.toLowerCase()}`, record),
         remove:        (type: ChangeableType, record: RemovedRecord)  => request<RecordsChanged>  ('REMOVE', `/dnsServer/records/${type.toLowerCase()}`, record),

@@ -60,6 +60,28 @@ function dnsServer({ method, path, body }: Asked): unknown {
         return status;
     }
 
+    if (method === 'PUT' && path === '/dnsServer/dso') {
+        const sent = body as { enabled?: boolean; push?: boolean; pushOverTCP?: boolean; pushProxy?: boolean; inactivityTimeout?: string | number; keepaliveInterval?: string | number; maxSubscriptionsPerClient?: number };
+        status = {
+            ...status,
+            dso: {
+                enabled:                   Boolean(sent.enabled),
+                inactivityTimeout:         sent.inactivityTimeout === 'infinite' ? 'infinite' : Number(sent.inactivityTimeout ?? 15),
+                keepaliveInterval:         sent.keepaliveInterval === 'infinite' ? 'infinite' : Number(sent.keepaliveInterval ?? 3600),
+                push:                      Boolean(sent.push),
+                pushOverTCP:               Boolean(sent.pushOverTCP),
+                pushProxy:                 Boolean(sent.pushProxy),
+                maxSubscriptionsPerClient: sent.maxSubscriptionsPerClient ?? 100,
+                maxQueuedChanges:          10000,
+                activeSessions:            0,
+                activeSubscriptions:       0,
+                subscriptions:             [],
+                proxyUpstreams:            []
+            }
+        };
+        return status;
+    }
+
     return undefined;
 
 }
@@ -158,15 +180,44 @@ describe('the name server', () => {
             body: { enabled: true, responsesPerSecond: 25, slip: 3, maxTCPConnections: 128 }
         });
 
+        field<HTMLInputElement>(root, '#dso', 'dsoEnabled').checked     = true;
+        field<HTMLInputElement>(root, '#dso', 'dsoPush').checked        = true;
+        field<HTMLInputElement>(root, '#dso', 'dsoPushOverTCP').checked = true;
+        field<HTMLInputElement>(root, '#dso', 'dsoPushProxy').checked   = true;
+        type(field(root, '#dso', 'dsoInactivityTimeout'), '30');
+        type(field(root, '#dso', 'dsoKeepaliveInterval'), '600');
+        type(field(root, '#dso', 'dsoMaxSubscriptions'),  '50');
+        submit(root, '#dso');
+
+        await until(() => /Saved, and in effect/.test(root.querySelector('#dso-note')!.textContent!), 'DSO not saved');
+
+        assert.match(root.querySelector('#over-dso')!.textContent!, /DNS Push on \(DoT\/SSH\/TCP, proxy on\)/);
+        assert.deepEqual(asked.filter(a => a.method === 'PUT' && a.path === '/dnsServer/dso')[0]!.body, {
+            enabled: true,
+            push: true,
+            pushOverTCP: true,
+            pushProxy: true,
+            inactivityTimeout: '30',
+            keepaliveInterval: '600',
+            maxSubscriptionsPerClient: 50
+        });
+
     });
 
-    it('renders detailed per-transport, query-type, rcode, answering and rate-limit metrics', async () => {
+    it('renders detailed per-transport, query-type, rcode, answering, rate-limit and DSO metrics', async () => {
 
         status = {
             serving: true, listen: '127.0.0.1', udp: '127.0.0.1:5353', tcp: '127.0.0.1:5353',
             records: 2, recordTypes: { A: 2 }, zones: [ 'example.org.' ],
             requestsReceived: 18, responsesSent: 15,
             ssh: { enabled: false, served: false, subsystem: 'dns@open.charging.cloud', url: null, hostKey: null, clients: 0 },
+            dso: {
+                enabled: true, inactivityTimeout: 15, keepaliveInterval: 3600,
+                push: true, pushOverTCP: false, pushProxy: true, maxSubscriptionsPerClient: 100, maxQueuedChanges: 10000,
+                activeSessions: 2, activeSubscriptions: 1,
+                subscriptions:  [ { client: 'cs001', remote: '127.0.0.1:54321', name: 'www.example.org.', type: 'A', class: 'IN', since: '2026-12-13T09:00:00Z' } ],
+                proxyUpstreams: [ { name: 'partner.example.net.', type: 'A', subscribers: 1, mode: 'Polling', nameServer: null, lastChange: null } ]
+            },
             metrics: {
                 byTransport: {
                     udp: { requests: 10, responses: 7 },
@@ -178,7 +229,8 @@ describe('the name server', () => {
                 byQueryType:    { A: 14, AXFR: 1, SOA: 3 },
                 byResponseCode: { NOERROR: 13, NXDOMAIN: 2 },
                 answering:      { authoritative: 12, forwarded: 2, forwardFailures: 1, noData: 1, truncated: 2, transfers: 1, notifiesReceived: 3 },
-                rateLimit:      { dropped: 3, slipped: 2, tcpRejected: 1, activeTCPConnections: 2 }
+                rateLimit:      { dropped: 3, slipped: 2, tcpRejected: 1, activeTCPConnections: 2 },
+                dso:            { activeSessions: 2, activeSubscriptions: 1, subscribesAccepted: 5, subscribesRefused: 1, subscriptionsEnded: 4, proxyUpstreams: 1 }
             }
         };
 
@@ -190,6 +242,9 @@ describe('the name server', () => {
         assert.equal(root.querySelector('#metrics-rcodes')!.textContent,       'NOERROR: 13, NXDOMAIN: 2');
         assert.match(root.querySelector('#metrics-answering')!.textContent!,   /authoritative 12, forwarded 2 \(1 failed\), NODATA 1, truncated 2, transfers 1, NOTIFY 3/);
         assert.match(root.querySelector('#metrics-ratelimit')!.textContent!,   /UDP dropped 3, slipped 2, TCP rejected 1, active TCP\/DoT streams 2/);
+        assert.match(root.querySelector('#metrics-dso')!.textContent!,         /sessions 2, active subscriptions 1, accepted 5, refused 1, ended 4, proxy watches 1/);
+        assert.match(root.querySelector('#dso-subscriptions')!.textContent!.replace(/\s+/g, ' '),   /cs001 www\.example\.org\. A/);
+        assert.match(root.querySelector('#dso-proxy-upstreams')!.textContent!.replace(/\s+/g, ' '), /partner\.example\.net\. A Polling 1/);
 
     });
 

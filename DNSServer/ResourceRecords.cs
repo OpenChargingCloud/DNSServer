@@ -54,7 +54,8 @@ namespace cloud.charging.open.DNSServer
     /// the next start answers too.
     /// </para>
     /// </remarks>
-    public sealed class ResourceRecords : IDNSZoneStore
+    public sealed class ResourceRecords : IDNSZoneStore,
+                                          IDNSZoneChangeNotifier
     {
 
         #region Data
@@ -64,6 +65,15 @@ namespace cloud.charging.open.DNSServer
         private readonly List<Zone>                                                 zones    = [];
         private readonly Func<IReadOnlyList<String>, IReadOnlyList<Zone>, String?>? persist;
         private readonly Func<DateTimeOffset>                                       now;
+
+        private sealed record Subscriber(DNSZoneSubscription                Subscription,
+                                         Action<DNSZoneChangeSet>           OnChange,
+                                         Func<IDNSResourceRecord, Boolean>  Filter);
+
+        private          Int64                                                      revision;
+        private          Dictionary<String, IDNSResourceRecord>                     servedByIdentity = new (StringComparer.Ordinal);
+        private readonly List<Subscriber>                                           subscribers      = [];
+        private          Boolean                                                    notifying;
 
         /// <summary>
         /// What a question is looked up in: every zone with its own store,
@@ -169,6 +179,13 @@ namespace cloud.charging.open.DNSServer
                     return records.Count;
             }
         }
+
+        /// <summary>
+        /// Monotonically increasing revision of served records for DNS Push
+        /// Notifications (RFC 8765, <see cref="IDNSZoneChangeNotifier"/>).
+        /// </summary>
+        public Int64 Revision
+            => Interlocked.Read(ref revision);
 
         #endregion
 
@@ -1403,6 +1420,44 @@ namespace cloud.charging.open.DNSServer
         #endregion
 
 
+        #region Subscribe(OnChange, Filter = null)
+
+        /// <summary>
+        /// Atomically captures the currently served records passing
+        /// <paramref name="Filter"/> and subscribes <paramref name="OnChange"/>
+        /// to every subsequent revision's <see cref="DNSZoneChangeSet"/>
+        /// (RFC 8765 DNS Push Notifications).
+        /// </summary>
+        public DNSZoneSubscription Subscribe(Action<DNSZoneChangeSet>            OnChange,
+                                             Func<IDNSResourceRecord, Boolean>?  Filter = null)
+        {
+
+            ArgumentNullException.ThrowIfNull(OnChange);
+
+            var filter = Filter ?? (_ => true);
+
+            lock (gate)
+            {
+
+                var snapshot     = servedByIdentity.Values.Where(filter).ToArray();
+                var subscription = new DNSZoneSubscription(Interlocked.Read(ref revision), snapshot, Unsubscribe);
+
+                subscribers.Add(new Subscriber(subscription, OnChange, filter));
+
+                return subscription;
+
+            }
+
+        }
+
+        private void Unsubscribe(DNSZoneSubscription Subscription)
+        {
+            lock (gate)
+                subscribers.RemoveAll(entry => ReferenceEquals(entry.Subscription, Subscription));
+        }
+
+        #endregion
+
         #region Lookup(Question, DNSSECOK, CancellationToken)
 
         /// <summary>
@@ -1544,6 +1599,15 @@ namespace cloud.charging.open.DNSServer
         private void Rebuild()
         {
 
+            if (notifying)
+                throw new InvalidOperationException("ResourceRecords cannot be mutated from within an IDNSZoneChangeNotifier callback.");
+
+            var before = servedByIdentity;
+            var after  = new Dictionary<String, IDNSResourceRecord>(StringComparer.Ordinal);
+
+            void Track(IDNSResourceRecord Record)
+                => after[DNSZoneRecordIdentity.Of(Record)] = Record;
+
             var served = zones.OrderByDescending(zone => zone.Apex.Length).
                                Select(zone => {
 
@@ -1553,21 +1617,32 @@ namespace cloud.charging.open.DNSServer
                                        if (!zone.HasSyncedData)
                                            return (Zone: zone, Store: (InMemoryDNSZone?) null);
 
-                                       var secondaryStore = new InMemoryDNSZone().Add([ zone.SOA(DefaultTTL) ]);
+                                       var soa            = zone.SOA(DefaultTTL);
+                                       var secondaryStore = new InMemoryDNSZone().Add([ soa ]);
+                                       Track(soa);
 
                                        if (!zone.SyncedRecords.Any(record => record.Type == DNSResourceRecordTypes.NS &&
                                                                              Normalized(record.DomainName.FullName) == zone.Apex))
                                        {
-                                           secondaryStore.Add(zone.NS(DefaultTTL));
+                                           var fallbackNS = zone.NS(DefaultTTL);
+                                           secondaryStore.Add(fallbackNS);
+                                           foreach (var ns in fallbackNS)
+                                               Track(ns);
                                        }
 
                                        secondaryStore.Add(zone.SyncedRecords);
+                                       foreach (var synced in zone.SyncedRecords)
+                                           Track(synced);
 
                                        return (Zone: zone, Store: (InMemoryDNSZone?) secondaryStore);
 
                                    }
 
-                                   return (Zone: zone, Store: (InMemoryDNSZone?) new InMemoryDNSZone().Add(MadeBy(zone)));
+                                   var made = MadeBy(zone);
+                                   foreach (var rr in made)
+                                       Track(rr);
+
+                                   return (Zone: zone, Store: (InMemoryDNSZone?) new InMemoryDNSZone().Add(made));
 
                                }).
                                ToArray();
@@ -1584,17 +1659,73 @@ namespace cloud.charging.open.DNSServer
                 if (matched.Zone is not null)
                 {
                     if (!matched.Zone.IsSecondary)
+                    {
                         matched.Store?.Add(record);
+                        Track(record);
+                    }
                 }
                 else
                 {
                     rest.Add(record);
                     restNames.Add(name);
+                    Track(record);
                 }
 
             }
 
-            stores = new Stores(served, rest, restNames);
+            stores           = new Stores(served, rest, restNames);
+            servedByIdentity = after;
+
+            var added   = after. Where (entry => !before.TryGetValue(entry.Key, out var was) || was.TimeToLive != entry.Value.TimeToLive).
+                                 Select(entry => entry.Value).
+                                 ToArray();
+
+            var removed = before.Where (entry => !after.ContainsKey(entry.Key)).
+                                 Select(entry => entry.Value).
+                                 ToArray();
+
+            if (added.Length == 0 && removed.Length == 0)
+                return;
+
+            var currentRevision = Interlocked.Increment(ref revision);
+
+            if (subscribers.Count == 0)
+                return;
+
+            var changeSet = new DNSZoneChangeSet(currentRevision, added, removed);
+
+            notifying = true;
+
+            try
+            {
+
+                foreach (var subscriber in subscribers.ToArray())
+                {
+
+                    if (subscriber.Subscription.IsEnded)
+                        continue;
+
+                    try
+                    {
+
+                        var matching = changeSet.Where(subscriber.Filter);
+
+                        if (!matching.IsEmpty)
+                            subscriber.OnChange(matching);
+
+                    }
+                    catch (Exception e)
+                    {
+                        subscriber.Subscription.Faulted(e);
+                    }
+
+                }
+
+            }
+            finally
+            {
+                notifying = false;
+            }
 
         }
 

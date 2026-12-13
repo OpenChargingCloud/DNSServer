@@ -178,8 +178,10 @@ namespace cloud.charging.open.DNSServer
         public const                String    HTTPRoot          = "cloud.charging.open.DNSServer.HTTPRoot.";
 
         private readonly Lock                                               settingsGate        = new ();
+        private readonly Lock                                               pushSubGate         = new ();
         private readonly SemaphoreSlim                                      serverLifecycleGate = new (1, 1);
         private readonly ConcurrentDictionary<String, DNSClientActivity>    sshActivity         = new (StringComparer.Ordinal);
+        private readonly List<(DNSPushSubscriptionInfo Info, DateTimeOffset Since)> activePushSubscriptions = [];
 
         private Int64                    requestsReceived;
         private Int64                    responsesSent;
@@ -187,6 +189,8 @@ namespace cloud.charging.open.DNSServer
         private volatile IDNSRequestHandler  queryHandler;
         private EncryptedDNSCertificate  dotCertificate;
         private EncryptedDNSCertificate  dohCertificate;
+        private DNSPushWatcher?          serverPushWatcher;
+        private DNSPushProxy?            serverPushProxy;
 
         #endregion
 
@@ -266,6 +270,26 @@ namespace cloud.charging.open.DNSServer
         /// response code, answering mode and rate limiting.
         /// </summary>
         public DNSMetrics         Metrics      { get; }
+
+        /// <summary>
+        /// The upstream DNS Push proxy watching external names for subscribers
+        /// when <c>dso.pushProxy</c> is enabled, or null.
+        /// </summary>
+        public DNSPushProxy?      ServerPushProxy
+            => serverPushProxy;
+
+        /// <summary>
+        /// Currently active DNS Push Notifications (RFC 8765) subscriptions
+        /// across all established DSO sessions.
+        /// </summary>
+        public IReadOnlyList<(DNSPushSubscriptionInfo Info, DateTimeOffset Since)> ActivePushSubscriptions
+        {
+            get
+            {
+                lock (pushSubGate)
+                    return [ .. activePushSubscriptions ];
+            }
+        }
 
         /// <summary>
         /// The machines that may ask over SSH.
@@ -1001,6 +1025,110 @@ namespace cloud.charging.open.DNSServer
 
         }
 
+        /// <summary>
+        /// Updates DNS Stateful Operations (RFC 8490) and DNS Push Notifications
+        /// (RFC 8765) settings at runtime, persists them to the configuration
+        /// file, gracefully ends open DSO sessions with a Retry Delay, and
+        /// restarts the DNS listeners with the new options.
+        /// </summary>
+        public async Task<(Boolean Changed, String? Error)> TrySetDSOAsync(DNSDSOSettings  DSO,
+                                                                           String?         By)
+        {
+
+            await serverLifecycleGate.WaitAsync().ConfigureAwait(false);
+
+            try
+            {
+
+                lock (settingsGate)
+                {
+
+                    var updated = Settings with { DSO = DSO };
+
+                    if (!ConfigFile.TryMergeSection(DNSServerSettings.SectionName,
+                                                    new JObject(new JProperty("dso", updated.DSO.ToJSON())),
+                                                    out var notSaved))
+                    {
+                        return (false, notSaved);
+                    }
+
+                    Settings = updated;
+
+                }
+
+                var wasRunning = Server.IsRunning;
+
+                if (wasRunning)
+                    await Server.Stop().ConfigureAwait(false);
+
+                lock (pushSubGate)
+                    activePushSubscriptions.Clear();
+
+                if (DSO.Enabled && DSO.Push && DSO.PushProxy)
+                    EnsurePushProxy();
+                else
+                    await DisposePushProxyAsync().ConfigureAwait(false);
+
+                Server = CreateServer(Settings, dotCertificate, dohCertificate);
+
+                if (wasRunning)
+                    await Server.Start().ConfigureAwait(false);
+
+                Log.Notice($"DNS Stateful Operations (DSO) {(DSO.Enabled ? "enabled" : "disabled")}" +
+                           (DSO.Enabled
+                                ? $": DNS Push {(DSO.Push ? "on" : "off")}" +
+                                  (DSO.Push ? $" (over TCP: {(DSO.PushOverTCP ? "on" : "off")}, proxy: {(DSO.PushProxy ? "on" : "off")}, max {(DSO.EffectiveMaxSubscriptionsPerClient?.ToString() ?? "unlimited")}/client)" : "")
+                                : "") +
+                           $".{(String.IsNullOrWhiteSpace(By) ? "" : $" ({By})")}",
+                           "dnsserver", "dso", "push");
+
+                return (true, null);
+
+            }
+            finally
+            {
+                serverLifecycleGate.Release();
+            }
+
+        }
+
+        private void EnsurePushProxy()
+        {
+
+            if (serverPushProxy is not null)
+                return;
+
+            var watcher = new DNSPushWatcher(this.DNSClient);
+            var proxy   = new DNSPushProxy(watcher);
+
+            proxy.OnPassedOn += (_, _, name, type, changes, subscribers) => {
+                Log.Info($"DNS Push proxy: {name.FullName.TrimEnd('.')} {type} changed upstream ({changes.Added.Count} added, {changes.Removed.Count} removed), pushed to {subscribers} subscriber(s).",
+                         "dnsserver", "dso", "push");
+                return Task.CompletedTask;
+            };
+
+            serverPushWatcher = watcher;
+            serverPushProxy   = proxy;
+
+        }
+
+        private async Task DisposePushProxyAsync()
+        {
+
+            var proxy   = serverPushProxy;
+            var watcher = serverPushWatcher;
+
+            serverPushProxy   = null;
+            serverPushWatcher = null;
+
+            if (proxy is not null)
+                await proxy.DisposeAsync().ConfigureAwait(false);
+
+            if (watcher is not null)
+                await watcher.DisposeAsync().ConfigureAwait(false);
+
+        }
+
         private async Task ReloadServerOnCertificateChangeAsync()
         {
 
@@ -1134,7 +1262,20 @@ namespace cloud.charging.open.DNSServer
                                  DoHServerCertificate        = dohCert,
 
                                  // Requests signed with them are verified, and their answers signed (RFC 8945).
-                                 TSIGKeys                    = CurrentSettings.TSIGKeys
+                                 TSIGKeys                    = CurrentSettings.TSIGKeys,
+
+                                 // DNS Stateful Operations (RFC 8490) and DNS Push Notifications (RFC 8765).
+                                 EnableDSO                         = CurrentSettings.DSO.Enabled,
+                                 DSOInactivityTimeout              = CurrentSettings.DSO.EffectiveInactivityTimeout,
+                                 DSOKeepaliveInterval              = CurrentSettings.DSO.EffectiveKeepaliveInterval,
+                                 EnableDNSPush                     = CurrentSettings.DSO.Enabled && CurrentSettings.DSO.Push,
+                                 DNSPushOverTCP                    = CurrentSettings.DSO.PushOverTCP,
+                                 DNSPushMaxQueuedChanges           = CurrentSettings.DSO.MaxQueuedChanges,
+                                 DNSPushMaxSubscriptionsPerClient  = CurrentSettings.DSO.EffectiveMaxSubscriptionsPerClient,
+                                 DNSPushZoneStore                  = Records,
+                                 DNSPushProxy                      = CurrentSettings.DSO.Enabled && CurrentSettings.DSO.Push && CurrentSettings.DSO.PushProxy
+                                                                         ? serverPushProxy
+                                                                         : null
                              }
                          );
 
@@ -1160,6 +1301,50 @@ namespace cloud.charging.open.DNSServer
             };
 
             server.OnDNSStreamConnectionRejected += (_, _) => Metrics.RecordTCPConnectionRejected();
+
+            server.OnDNSPushSubscribe += (timestamp, _, subscription, responseCode, refusal, _) => {
+
+                var accepted = responseCode == DNSResponseCodes.NoError;
+                Metrics.RecordDNSPushSubscribe(accepted);
+
+                var who = subscription.ClientIdentity ?? subscription.RemoteSocket.ToString();
+
+                if (accepted)
+                {
+                    lock (pushSubGate)
+                        activePushSubscriptions.Add((subscription, timestamp));
+
+                    Log.Info($"DNS Push: '{who}' subscribed to {subscription.Name.FullName} {ADNSResourceRecord.TypeName(subscription.Type)}.",
+                             "dnsserver", "dso", "push");
+                }
+                else
+                {
+                    Log.Warning($"DNS Push: '{who}' subscribe to {subscription.Name.FullName} {ADNSResourceRecord.TypeName(subscription.Type)} refused ({responseCode}): {refusal}.",
+                                "dnsserver", "dso", "push", "security");
+                }
+
+                return Task.CompletedTask;
+
+            };
+
+            server.OnDNSPushSubscriptionEnded += (_, _, subscription, reason, _) => {
+
+                Metrics.RecordDNSPushSubscriptionEnded();
+
+                lock (pushSubGate)
+                {
+                    var index = activePushSubscriptions.FindIndex(entry => entry.Info == subscription);
+                    if (index >= 0)
+                        activePushSubscriptions.RemoveAt(index);
+                }
+
+                var who = subscription.ClientIdentity ?? subscription.RemoteSocket.ToString();
+                Log.Info($"DNS Push: subscription of '{who}' to {subscription.Name.FullName} {ADNSResourceRecord.TypeName(subscription.Type)} ended ({reason}).",
+                         "dnsserver", "dso", "push");
+
+                return Task.CompletedTask;
+
+            };
 
             return server;
 
@@ -1406,7 +1591,11 @@ namespace cloud.charging.open.DNSServer
             {
 
                 // Rebuilt here so certificates imported after the constructor
-                // (e.g. --import-tls-server-identity) are picked up before binding.
+                // (e.g. --import-tls-server-identity) and DSO push proxy are
+                // ready before binding.
+                if (Settings.DSO.Enabled && Settings.DSO.Push && Settings.DSO.PushProxy)
+                    EnsurePushProxy();
+
                 Server = CreateServer(Settings, dotCertificate, dohCertificate);
 
                 ProbePorts();
@@ -1544,6 +1733,9 @@ namespace cloud.charging.open.DNSServer
             try
             {
                 await Server.Stop().ConfigureAwait(false);
+                lock (pushSubGate)
+                    activePushSubscriptions.Clear();
+                await DisposePushProxyAsync().ConfigureAwait(false);
             }
             finally
             {
@@ -1699,7 +1891,11 @@ namespace cloud.charging.open.DNSServer
                    new JProperty("requestsReceived",  RequestsReceived),
                    new JProperty("responsesSent",     ResponsesSent),
                    new JProperty("rateLimit",         Settings.RateLimit.ToJSON()),
-                   new JProperty("metrics",           Metrics.ToJSON(Server.ActiveStreamConnections)),
+                   new JProperty("dso",               DSOStatusJSON()),
+                   new JProperty("metrics",           Metrics.ToJSON(Server.ActiveStreamConnections,
+                                                                     Server.ActiveDSOSessions,
+                                                                     Server.ActiveDNSPushSubscriptions,
+                                                                     serverPushProxy?.Names ?? 0)),
                    new JProperty("ssh",               new JObject(
                        new JProperty("enabled",           Settings.SSHEnabled),
                        new JProperty("served",            DNSOverSSH),
@@ -1709,6 +1905,40 @@ namespace cloud.charging.open.DNSServer
                        new JProperty("clients",           Settings.SSHClients.Count)
                    ))
                );
+
+        private JObject DSOStatusJSON()
+        {
+
+            var json = Settings.DSO.ToJSON();
+
+            json.Add(new JProperty("activeSessions",       Server.ActiveDSOSessions));
+            json.Add(new JProperty("activeSubscriptions",  Server.ActiveDNSPushSubscriptions));
+
+            var subs = ActivePushSubscriptions;
+
+            json.Add(new JProperty("subscriptions", new JArray(subs.Select(entry => new JObject(
+                new JProperty("client",  entry.Info.ClientIdentity),
+                new JProperty("remote",  entry.Info.RemoteSocket.ToString()),
+                new JProperty("name",    entry.Info.Name.FullName),
+                new JProperty("type",    ADNSResourceRecord.TypeName(entry.Info.Type)),
+                new JProperty("class",   entry.Info.Class.ToString()),
+                new JProperty("since",   entry.Since.ToString("o"))
+            )))));
+
+            var upstreams = serverPushProxy?.Upstreams ?? [];
+
+            json.Add(new JProperty("proxyUpstreams", new JArray(upstreams.Select(up => new JObject(
+                new JProperty("name",         up.Name.FullName),
+                new JProperty("type",         ADNSResourceRecord.TypeName(up.Type)),
+                new JProperty("subscribers",  up.Subscribers),
+                new JProperty("mode",         up.Mode.ToString()),
+                new JProperty("nameServer",   up.NameServer?.ToString()),
+                new JProperty("lastChange",   up.LastChange?.ToString("o"))
+            )))));
+
+            return json;
+
+        }
 
         #endregion
 

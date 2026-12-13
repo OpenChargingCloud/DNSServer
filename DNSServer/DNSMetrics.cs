@@ -69,6 +69,9 @@ namespace cloud.charging.open.DNSServer
         private Int64  rateLimitDropped;
         private Int64  rateLimitSlipped;
         private Int64  tcpConnectionsRejected;
+        private Int64  dsoSubscribesAccepted;
+        private Int64  dsoSubscribesRefused;
+        private Int64  dsoSubscriptionsEnded;
 
         #endregion
 
@@ -84,6 +87,9 @@ namespace cloud.charging.open.DNSServer
         public Int64 RateLimitDropped       => Interlocked.Read(ref rateLimitDropped);
         public Int64 RateLimitSlipped       => Interlocked.Read(ref rateLimitSlipped);
         public Int64 TCPConnectionsRejected => Interlocked.Read(ref tcpConnectionsRejected);
+        public Int64 DSOSubscribesAccepted  => Interlocked.Read(ref dsoSubscribesAccepted);
+        public Int64 DSOSubscribesRefused   => Interlocked.Read(ref dsoSubscribesRefused);
+        public Int64 DSOSubscriptionsEnded  => Interlocked.Read(ref dsoSubscriptionsEnded);
 
         #endregion
 
@@ -155,6 +161,17 @@ namespace cloud.charging.open.DNSServer
         public void RecordTCPConnectionRejected()
             => Interlocked.Increment(ref tcpConnectionsRejected);
 
+        public void RecordDNSPushSubscribe(Boolean Accepted)
+        {
+            if (Accepted)
+                Interlocked.Increment(ref dsoSubscribesAccepted);
+            else
+                Interlocked.Increment(ref dsoSubscribesRefused);
+        }
+
+        public void RecordDNSPushSubscriptionEnded()
+            => Interlocked.Increment(ref dsoSubscriptionsEnded);
+
         #endregion
 
         #region Helpers & ToJSON(ActiveTCPConnections)
@@ -195,7 +212,10 @@ namespace cloud.charging.open.DNSServer
                    new JProperty("responses",  Interlocked.Read(ref Pair.Responses))
                );
 
-        public JObject ToJSON(Int32 ActiveTCPConnections)
+        public JObject ToJSON(Int32 ActiveTCPConnections,
+                              Int32 ActiveDSOSessions          = 0,
+                              Int32 ActiveDNSPushSubscriptions = 0,
+                              Int32 PushProxyUpstreams         = 0)
 
             => new (
                    new JProperty("byTransport", new JObject(
@@ -235,6 +255,14 @@ namespace cloud.charging.open.DNSServer
                        new JProperty("slipped",               RateLimitSlipped),
                        new JProperty("tcpRejected",           TCPConnectionsRejected),
                        new JProperty("activeTCPConnections",  ActiveTCPConnections)
+                   )),
+                   new JProperty("dso", new JObject(
+                       new JProperty("activeSessions",        ActiveDSOSessions),
+                       new JProperty("activeSubscriptions",   ActiveDNSPushSubscriptions),
+                       new JProperty("subscribesAccepted",    DSOSubscribesAccepted),
+                       new JProperty("subscribesRefused",     DSOSubscribesRefused),
+                       new JProperty("subscriptionsEnded",    DSOSubscriptionsEnded),
+                       new JProperty("proxyUpstreams",        PushProxyUpstreams)
                    ))
                );
 
