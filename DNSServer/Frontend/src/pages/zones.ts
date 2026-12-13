@@ -1,4 +1,4 @@
-import { api, type ConfiguredTSIGKey, type ListedZone, type NewZone, type Zone, type ZonePrimariesChange, type ZoneSOAChange, type ZoneTransfers, type ZonesChanged } from '../api/client';
+import { api, type ConfiguredTSIGKey, type ListedZone, type NewZone, type Zone, type ZoneDNSSECChange, type ZonePrimariesChange, type ZoneSOAChange, type ZoneTransfers, type ZonesChanged } from '../api/client';
 import { auth } from '../auth';
 import type { Page } from '@node/router';
 import { mayButNot, reloadButton, shell } from '@node/shell';
@@ -60,6 +60,7 @@ export const zonesPage: Page = {
         /** The zone the form of the secondaries is of. */
         let picked:          string | null = null;
         let pickedSOA:       string | null = null;
+        let pickedDNSSEC:    string | null = null;
         let pickedSecondary: string | null = null;
         let newZoneRole:     'primary' | 'secondary' = 'primary';
 
@@ -84,6 +85,7 @@ export const zonesPage: Page = {
                 <div class="cards stacked">
                     ${zonesCard(zones)}
                     ${primaryZones.length > 0 ? soaCard(primaryZones) : nothing}
+                    ${primaryZones.length > 0 ? dnssecCard(primaryZones) : nothing}
                     ${secondaryZones.length > 0 ? primariesCard(secondaryZones) : nothing}
                     ${zones.length > 0 ? transferCard(zones) : nothing}
                     ${addCard()}
@@ -154,6 +156,13 @@ export const zonesPage: Page = {
 
                     ${Zone.syncStatus?.error ? html`<p class="form-error zone-note">${Zone.syncStatus.error}</p>` : nothing}
                     ${Zone.note !== null ? html`<p class="form-error zone-note">${Zone.note}</p>` : nothing}
+
+                    ${Zone.dnssec?.signed ? html`
+                        <p class="hint zone-dnssec" data-zone-dnssec="${Zone.name}">
+                            DNSSEC signed: ${Zone.dnssec.algorithmName} (${Zone.dnssec.algorithm}), ${Zone.dnssec.denial.toUpperCase()},
+                            keys ${Zone.dnssec.keys.map(k => `${k.role} ${k.keyTag}`).join(', ')}${Zone.dnssec.signaturesExpireAt ? `, expires ${formatTimestamp(Zone.dnssec.signaturesExpireAt)}` : ''}.
+                        </p>
+                    ` : nothing}
 
                     ${Zone.lastTransfer !== null ? html`
                         <p class="hint zone-last-transfer">
@@ -286,6 +295,180 @@ export const zonesPage: Page = {
 
             void change(() => api.dnsServer.setSOA(soa), '#zone-soa');
 
+        }
+
+
+        /** Online DNSSEC signing, key management and DS records of a primary zone. */
+        function dnssecCard(PrimaryZones: ListedZone[]): TemplateResult {
+
+            const zone   = PrimaryZones.find(candidate => candidate.name === pickedDNSSEC) ?? PrimaryZones[0]!;
+            const dnssec = zone.dnssec;
+            const enabled      = dnssec?.enabled ?? false;
+            const algorithm    = dnssec?.algorithm ?? 13;
+            const denial       = dnssec?.denial ?? 'nsec3';
+            const iterations   = dnssec?.nsec3Iterations ?? 0;
+            const salt         = dnssec?.nsec3Salt ?? '';
+            const optOut       = dnssec?.nsec3OptOut ?? false;
+            const validityDays = Math.max(1, Math.round((dnssec?.signatureValidity ?? 2592000) / 86400));
+            const resignDays   = Math.max(1, Math.round((dnssec?.resignBefore ?? 604800) / 86400));
+            const singleKey    = dnssec?.singleKey ?? false;
+            const keys         = dnssec?.keys ?? [];
+
+            return html`
+                <section class="card" id="zone-dnssec-card">
+
+                    <h2><i class="fa-solid fa-shield-halved"></i> DNSSEC online signing</h2>
+
+                    <form id="zone-dnssec" class="form-stack" @submit=${onSaveDNSSEC}>
+
+                        <label>Primary zone
+                            <select name="zone" ?disabled=${!mayChange}
+                                    @change=${(event: Event) => { pickedDNSSEC = (event.target as HTMLSelectElement).value; draw(); }}>
+                                ${PrimaryZones.map(candidate => html`<option value="${candidate.name}" ?selected=${candidate.name === zone.name}>${candidate.name}</option>`)}
+                            </select>
+                        </label>
+
+                        <label class="checkbox-row">
+                            <input type="checkbox" name="enabled" ?checked=${enabled} ?disabled=${!mayChange} />
+                            <span>Enable online DNSSEC signing (RFC 4035 / RFC 5155)</span>
+                        </label>
+
+                        <label>Signing algorithm
+                            <select name="algorithm" ?disabled=${!mayChange}>
+                                <option value="13" ?selected=${algorithm === 13}>13 — ECDSAP256SHA256 (recommended)</option>
+                                <option value="14" ?selected=${algorithm === 14}>14 — ECDSAP384SHA384</option>
+                                <option value="15" ?selected=${algorithm === 15}>15 — ED25519</option>
+                                <option value="16" ?selected=${algorithm === 16}>16 — ED448</option>
+                                <option value="8"  ?selected=${algorithm === 8}>8 — RSASHA256</option>
+                                <option value="10" ?selected=${algorithm === 10}>10 — RSASHA512</option>
+                            </select>
+                        </label>
+
+                        <label>Authenticated denial of existence
+                            <select name="denial" ?disabled=${!mayChange}>
+                                <option value="nsec3" ?selected=${denial === 'nsec3'}>NSEC3 (RFC 5155, hashed chain)</option>
+                                <option value="nsec"  ?selected=${denial === 'nsec'}>NSEC (RFC 4034)</option>
+                            </select>
+                        </label>
+
+                        <label class="checkbox-row">
+                            <input type="checkbox" name="singleKey" ?checked=${singleKey} ?disabled=${!mayChange} />
+                            <span>Use a single Combined Signing Key (CSK) instead of separate KSK + ZSK</span>
+                        </label>
+
+                        <label>Signature validity (days)
+                            <input type="number" name="validityDays" min="1" max="365" step="1" required ?disabled=${!mayChange}
+                                   .value=${String(validityDays)} />
+                        </label>
+
+                        <label>Automatic re-sign lead time (days before expiry)
+                            <input type="number" name="resignDays" min="1" max="364" step="1" required ?disabled=${!mayChange}
+                                   .value=${String(resignDays)} />
+                        </label>
+
+                        <label>NSEC3 extra iterations
+                            <input type="number" name="nsec3Iterations" min="0" max="100" step="1" required ?disabled=${!mayChange}
+                                   .value=${String(iterations)} />
+                            <span class="hint">RFC 9276 §3.1 recommends 0 extra iterations and an empty salt.</span>
+                        </label>
+
+                        <label>NSEC3 salt (hex, optional)
+                            <input type="text" name="nsec3Salt" autocomplete="off" spellcheck="false" ?disabled=${!mayChange}
+                                   placeholder="(empty)" .value=${salt} />
+                        </label>
+
+                        <label class="checkbox-row">
+                            <input type="checkbox" name="nsec3OptOut" ?checked=${optOut} ?disabled=${!mayChange} />
+                            <span>NSEC3 Opt-Out for insecure delegations (RFC 5155 §6)</span>
+                        </label>
+
+                        <div class="form-actions">
+                            <button type="submit" class="btn primary" ?disabled=${!mayChange}>Save DNSSEC</button>
+                            ${dnssec?.signed ? html`
+                                <button type="button" class="btn" id="dnssec-resign" ?disabled=${!mayChange}
+                                        @click=${() => onResignDNSSEC(zone.name)}>Re-sign now</button>
+                                <button type="button" class="btn" id="dnssec-rollover-zsk" ?disabled=${!mayChange}
+                                        @click=${() => onRolloverDNSSEC(zone.name, 'zsk')}>Rollover ZSK</button>
+                                <button type="button" class="btn" id="dnssec-rollover-ksk" ?disabled=${!mayChange}
+                                        @click=${() => onRolloverDNSSEC(zone.name, 'ksk')}>Rollover KSK</button>
+                            ` : nothing}
+                            <span id="zone-dnssec-note"  class="form-notice" role="status"></span>
+                            <span id="zone-dnssec-error" class="form-error"  role="alert"></span>
+                        </div>
+
+                    </form>
+
+                    ${keys.length > 0 ? html`
+                        <div class="table-scroll">
+                            <table class="records" id="zone-dnssec-keys">
+                                <thead>
+                                    <tr><th>Role</th><th>Key tag</th><th>Algorithm</th><th>DS (SHA-256) for parent zone</th></tr>
+                                </thead>
+                                <tbody>
+                                    ${keys.map(k => html`
+                                        <tr>
+                                            <td><span class="chip">${k.role}</span></td>
+                                            <td>${k.keyTag}</td>
+                                            <td>${k.algorithmName} (${k.algorithm})</td>
+                                            <td><code>${k.role === 'KSK' || k.role === 'CSK' ? k.dsSha256 : '(ZSK — signed by KSK)'}</code></td>
+                                        </tr>
+                                    `)}
+                                </tbody>
+                            </table>
+                        </div>
+                    ` : nothing}
+
+                </section>
+            `;
+
+        }
+
+
+        function onSaveDNSSEC(event: SubmitEvent): void {
+
+            event.preventDefault();
+
+            const form            = event.currentTarget as HTMLFormElement;
+            const name            = field(form, 'zone');
+            const enabled         = form.querySelector<HTMLInputElement>('input[name="enabled"]')?.checked ?? false;
+            const algorithm       = numberField(form, 'algorithm');
+            const denial          = (field(form, 'denial') === 'nsec' ? 'nsec' : 'nsec3') as 'nsec' | 'nsec3';
+            const singleKey       = form.querySelector<HTMLInputElement>('input[name="singleKey"]')?.checked ?? false;
+            const validityDays    = numberField(form, 'validityDays');
+            const resignDays      = numberField(form, 'resignDays');
+            const nsec3Iterations = numberField(form, 'nsec3Iterations');
+            const nsec3Salt       = field(form, 'nsec3Salt');
+            const nsec3OptOut     = form.querySelector<HTMLInputElement>('input[name="nsec3OptOut"]')?.checked ?? false;
+
+            const payload: ZoneDNSSECChange = {
+                name,
+                enabled,
+                ...(Number.isNaN(algorithm) ? {} : { algorithm }),
+                denial,
+                singleKey,
+                ...(Number.isNaN(validityDays)    ? {} : { signatureValidity: validityDays * 86400 }),
+                ...(Number.isNaN(resignDays)      ? {} : { resignBefore:      resignDays   * 86400 }),
+                ...(Number.isNaN(nsec3Iterations) ? {} : { nsec3Iterations }),
+                nsec3Salt,
+                nsec3OptOut
+            };
+
+            pickedDNSSEC = name;
+
+            void change(() => api.dnsServer.setDNSSEC(payload), '#zone-dnssec');
+
+        }
+
+
+        function onResignDNSSEC(Name: string): void {
+            pickedDNSSEC = Name;
+            void change(() => api.dnsServer.resignZone(Name), '#zone-dnssec');
+        }
+
+
+        function onRolloverDNSSEC(Name: string, Role: 'zsk' | 'ksk' | 'all'): void {
+            pickedDNSSEC = Name;
+            void change(() => api.dnsServer.rolloverZone(Name, Role), '#zone-dnssec');
         }
 
 
@@ -562,7 +745,7 @@ export const zonesPage: Page = {
          * the list.
          */
         async function change(Send:  () => Promise<ZonesChanged>,
-                              From:  '#add-zone' | '#zones' | '#zone-transfer' | '#zone-soa' | '#zone-primaries',
+                              From:  '#add-zone' | '#zones' | '#zone-transfer' | '#zone-soa' | '#zone-dnssec' | '#zone-primaries',
                               Form:  HTMLFormElement | null = null): Promise<void> {
 
             const note   = content.querySelector<HTMLElement>(`${From}-note`);

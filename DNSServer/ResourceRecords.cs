@@ -65,6 +65,14 @@ namespace cloud.charging.open.DNSServer
         private readonly List<Zone>                                                 zones    = [];
         private readonly Func<IReadOnlyList<String>, IReadOnlyList<Zone>, String?>? persist;
         private readonly Func<DateTimeOffset>                                       now;
+        private readonly DNSSECKeyStore?                                            keyStore;
+
+        private sealed record SignedZoneCache(String                            Fingerprint,
+                                              ZoneDNSSEC                        Policy,
+                                              IReadOnlyList<IDNSResourceRecord> SignedRecords,
+                                              ZoneDNSSECState                   State);
+
+        private readonly Dictionary<String, SignedZoneCache>                        signedCache = new (StringComparer.Ordinal);
 
         private sealed record Subscriber(DNSZoneSubscription                Subscription,
                                          Action<DNSZoneChangeSet>           OnChange,
@@ -210,12 +218,14 @@ namespace cloud.charging.open.DNSServer
         /// <param name="Persist">Writes the records, as zone-file lines, and the zones to where they are kept between starts: null where that worked, why not otherwise. Null to keep them in memory only.</param>
         /// <param name="Now">What time it is, for the serials of the zones; the clock by default.</param>
         public ResourceRecords(TimeSpan                                                     DefaultTTL,
-                               Func<IReadOnlyList<String>, IReadOnlyList<Zone>, String?>?  Persist  = null,
-                               Func<DateTimeOffset>?                                        Now      = null)
+                               Func<IReadOnlyList<String>, IReadOnlyList<Zone>, String?>?  Persist   = null,
+                               Func<DateTimeOffset>?                                        Now       = null,
+                               DNSSECKeyStore?                                              KeyStore  = null)
         {
             this.DefaultTTL  = DefaultTTL;
             this.persist     = Persist;
             this.now         = Now ?? (() => DateTimeOffset.UtcNow);
+            this.keyStore    = KeyStore;
         }
 
         #endregion
@@ -1003,6 +1013,18 @@ namespace cloud.charging.open.DNSServer
                 var soa        = zone.SOA(DefaultTTL);
                 var transfer   = new List<IDNSResourceRecord> { soa };
 
+                if (zone.DNSSEC.Enabled &&
+                    signedCache.TryGetValue(zone.Apex, out var cachedSigned) &&
+                    cachedSigned.State.Signed)
+                {
+                    foreach (var signedRecord in cachedSigned.SignedRecords)
+                        if (signedRecord.Type != DNSResourceRecordTypes.SOA)
+                            transfer.Add(signedRecord);
+
+                    transfer.Add(soa);
+                    return (zone, transfer);
+                }
+
                 transfer.AddRange(zone.NS(DefaultTTL));
                 transfer.AddRange(records.Where(record => OwnerOf(Normalized(record.DomainName.FullName)) == zone));
 
@@ -1038,6 +1060,276 @@ namespace cloud.charging.open.DNSServer
             return dot < 0
                        ? ""
                        : NormalizedName[(dot + 1)..];
+
+        }
+
+        #endregion
+
+        #region DNSSEC: DNSSECStateOf / SignedZoneCount / ZonesDueForResign / TrySetDNSSEC / TryResignZone / TryRolloverDNSSEC
+
+        /// <summary>
+        /// Live DNSSEC signing state of the given zone (never includes private keys).
+        /// </summary>
+        public ZoneDNSSECState DNSSECStateOf(Zone Zone)
+        {
+            lock (gate)
+            {
+                if (signedCache.TryGetValue(Zone.Apex, out var cached))
+                    return cached.State;
+
+                var summaries = !Zone.IsSecondary && Zone.DNSSEC.Enabled && keyStore is not null
+                                    ? keyStore.SummariesOf(Zone.Name, Zone.DNSSEC)
+                                    : [];
+
+                return new ZoneDNSSECState(Zone.DNSSEC, Signed: false, SignedAt: null, SignaturesExpireAt: null, Keys: summaries);
+            }
+        }
+
+        /// <summary>
+        /// Number of primary zones currently served with active DNSSEC signatures.
+        /// </summary>
+        public Int32 SignedZoneCount
+        {
+            get
+            {
+                lock (gate)
+                    return signedCache.Values.Count(c => c.State.Signed);
+            }
+        }
+
+        /// <summary>
+        /// Signed primary zones whose RRSIG expiration is within their configured
+        /// <see cref="ZoneDNSSEC.ResignBefore"/> window at <paramref name="Now"/>.
+        /// </summary>
+        public IReadOnlyList<Zone> ZonesDueForResign(DateTimeOffset Now)
+        {
+            lock (gate)
+            {
+                var due = new List<Zone>();
+                foreach (var zone in zones)
+                {
+                    if (zone.IsSecondary || !zone.DNSSEC.Enabled)
+                        continue;
+
+                    if (!signedCache.TryGetValue(zone.Apex, out var cached) ||
+                        !cached.State.Signed ||
+                        cached.State.SignaturesExpireAt is not DateTimeOffset expiresAt ||
+                        Now + zone.DNSSEC.ResignBefore >= expiresAt)
+                    {
+                        due.Add(zone);
+                    }
+                }
+                return due;
+            }
+        }
+
+        /// <summary>
+        /// Enable, reconfigure, or disable online DNSSEC signing on a primary zone.
+        /// Generates signing keys automatically when needed, bumps the SOA serial,
+        /// persists to configuration.json, signs the zone immediately, and triggers NOTIFY.
+        /// </summary>
+        public Boolean TrySetDNSSEC(String                                  Name,
+                                    ZoneDNSSEC                              Policy,
+                                    out Zone?                               Changed,
+                                    out ZoneDNSSECState?                    State,
+                                    [NotNullWhen(false)] out String?        Error,
+                                    out Boolean                             NotSaved)
+        {
+
+            Changed  = null;
+            State    = null;
+            Error    = null;
+            NotSaved = false;
+
+            var apex = Normalized(Name);
+
+            lock (gate)
+            {
+
+                if (zones.FirstOrDefault(z => z.Apex == apex) is not Zone zone)
+                {
+                    Error = $"The name server is not authoritative for {Name}.";
+                    return false;
+                }
+
+                if (zone.IsSecondary)
+                {
+                    Error = $"Cannot configure local DNSSEC signing on secondary zone {zone.Name.FullName}: signed records transferred from its primary are served as received.";
+                    return false;
+                }
+
+                if (Policy.Enabled && keyStore is null)
+                {
+                    Error = "No DNSSEC key store is configured on this server.";
+                    return false;
+                }
+
+                if (Policy.Enabled)
+                {
+                    try
+                    {
+                        keyStore!.EnsureKeys(zone.Name, Policy);
+                    }
+                    catch (Exception e)
+                    {
+                        Error = $"Could not prepare DNSSEC keys for {zone.Name.FullName}: {e.Message}";
+                        return false;
+                    }
+                }
+
+                var updated = zone with {
+                                  DNSSEC = Policy,
+                                  Serial = Zone.NextSerial(zone.Serial, now())
+                              };
+
+                var nextZones = zones.Select(other => other == zone ? updated : other).ToList();
+
+                if (!TryCommit(records, nextZones, out Error, ForceResignApex: apex))
+                {
+                    NotSaved = true;
+                    return false;
+                }
+
+                Changed = updated;
+                State   = DNSSECStateOf(updated);
+                return true;
+
+            }
+
+        }
+
+        /// <summary>
+        /// Force an immediate re-sign of a DNSSEC-enabled primary zone with fresh
+        /// signature inception/expiration timestamps and a bumped SOA serial.
+        /// </summary>
+        public Boolean TryResignZone(String                                 Name,
+                                     out Zone?                              Changed,
+                                     out ZoneDNSSECState?                   State,
+                                     [NotNullWhen(false)] out String?       Error,
+                                     out Boolean                            NotSaved)
+        {
+
+            Changed  = null;
+            State    = null;
+            Error    = null;
+            NotSaved = false;
+
+            var apex = Normalized(Name);
+
+            lock (gate)
+            {
+
+                if (zones.FirstOrDefault(z => z.Apex == apex) is not Zone zone)
+                {
+                    Error = $"The name server is not authoritative for {Name}.";
+                    return false;
+                }
+
+                if (zone.IsSecondary)
+                {
+                    Error = $"Cannot re-sign secondary zone {zone.Name.FullName}.";
+                    return false;
+                }
+
+                if (!zone.DNSSEC.Enabled)
+                {
+                    Error = $"DNSSEC signing is not enabled on {zone.Name.FullName}.";
+                    return false;
+                }
+
+                if (keyStore is null)
+                {
+                    Error = "No DNSSEC key store is configured on this server.";
+                    return false;
+                }
+
+                var updated   = zone with { Serial = Zone.NextSerial(zone.Serial, now()) };
+                var nextZones = zones.Select(other => other == zone ? updated : other).ToList();
+
+                if (!TryCommit(records, nextZones, out Error, ForceResignApex: apex))
+                {
+                    NotSaved = true;
+                    return false;
+                }
+
+                Changed = updated;
+                State   = DNSSECStateOf(updated);
+                return true;
+
+            }
+
+        }
+
+        /// <summary>
+        /// Rotate ZSK, KSK, or all active signing keys of a DNSSEC-enabled primary zone,
+        /// bump its SOA serial, re-sign immediately, and return the updated key summaries &amp; DS records.
+        /// </summary>
+        public Boolean TryRolloverDNSSEC(String                                 Name,
+                                         DNSSECRolloverRole                     Role,
+                                         out Zone?                              Changed,
+                                         out ZoneDNSSECState?                   State,
+                                         [NotNullWhen(false)] out String?       Error,
+                                         out Boolean                            NotSaved)
+        {
+
+            Changed  = null;
+            State    = null;
+            Error    = null;
+            NotSaved = false;
+
+            var apex = Normalized(Name);
+
+            lock (gate)
+            {
+
+                if (zones.FirstOrDefault(z => z.Apex == apex) is not Zone zone)
+                {
+                    Error = $"The name server is not authoritative for {Name}.";
+                    return false;
+                }
+
+                if (zone.IsSecondary)
+                {
+                    Error = $"Cannot roll over DNSSEC keys on secondary zone {zone.Name.FullName}.";
+                    return false;
+                }
+
+                if (!zone.DNSSEC.Enabled)
+                {
+                    Error = $"DNSSEC signing is not enabled on {zone.Name.FullName}.";
+                    return false;
+                }
+
+                if (keyStore is null)
+                {
+                    Error = "No DNSSEC key store is configured on this server.";
+                    return false;
+                }
+
+                try
+                {
+                    keyStore.Rollover(zone.Name, zone.DNSSEC, Role);
+                }
+                catch (Exception e)
+                {
+                    Error = $"Could not roll over DNSSEC keys for {zone.Name.FullName}: {e.Message}";
+                    return false;
+                }
+
+                var updated   = zone with { Serial = Zone.NextSerial(zone.Serial, now()) };
+                var nextZones = zones.Select(other => other == zone ? updated : other).ToList();
+
+                if (!TryCommit(records, nextZones, out Error, ForceResignApex: apex))
+                {
+                    NotSaved = true;
+                    return false;
+                }
+
+                Changed = updated;
+                State   = DNSSECStateOf(updated);
+                return true;
+
+            }
 
         }
 
@@ -1551,7 +1843,7 @@ namespace cloud.charging.open.DNSServer
 
         #endregion
 
-        #region (private) TryCommit(Records, Zones, out Error)
+        #region (private) TryCommit(Records, Zones, out Error, ForceResignApex = null)
 
         /// <summary>
         /// Write the given records and zones, and - where that worked - answer
@@ -1559,7 +1851,8 @@ namespace cloud.charging.open.DNSServer
         /// </summary>
         private Boolean TryCommit(IReadOnlyList<IDNSResourceRecord>  Records,
                                   IReadOnlyList<Zone>                Zones,
-                                  [NotNullWhen(false)] out String?   Error)
+                                  [NotNullWhen(false)] out String?   Error,
+                                  String?                            ForceResignApex = null)
         {
 
             Error = persist?.Invoke([ .. Records.Select(record => record.ToZoneFileString()) ], Zones);
@@ -1579,7 +1872,7 @@ namespace cloud.charging.open.DNSServer
             zones.Clear();
             zones.AddRange(updatedZones);
 
-            Rebuild();
+            Rebuild(ForceResignApex);
 
             OnCommitted?.Invoke(before, updatedZones);
 
@@ -1589,14 +1882,14 @@ namespace cloud.charging.open.DNSServer
 
         #endregion
 
-        #region (private) Rebuild()
+        #region (private) Rebuild(ForceResignApex = null)
 
         /// <summary>
         /// The stores made anew from the records and zones, and put in place in
         /// one step: a lookup in between finds either all of what was before, or
         /// all of what is now.
         /// </summary>
-        private void Rebuild()
+        private void Rebuild(String? ForceResignApex = null)
         {
 
             if (notifying)
@@ -1608,44 +1901,17 @@ namespace cloud.charging.open.DNSServer
             void Track(IDNSResourceRecord Record)
                 => after[DNSZoneRecordIdentity.Of(Record)] = Record;
 
-            var served = zones.OrderByDescending(zone => zone.Apex.Length).
-                               Select(zone => {
+            var orderedZones = zones.OrderByDescending(zone => zone.Apex.Length).ToArray();
+            var activeApexes = orderedZones.Select(zone => zone.Apex).ToHashSet(StringComparer.Ordinal);
 
-                                   if (zone.IsSecondary)
-                                   {
+            // Drop DNSSEC cache entries for zones that were removed.
+            foreach (var staleApex in signedCache.Keys.Where(k => !activeApexes.Contains(k)).ToArray())
+                signedCache.Remove(staleApex);
 
-                                       if (!zone.HasSyncedData)
-                                           return (Zone: zone, Store: (InMemoryDNSZone?) null);
-
-                                       var soa            = zone.SOA(DefaultTTL);
-                                       var secondaryStore = new InMemoryDNSZone().Add([ soa ]);
-                                       Track(soa);
-
-                                       if (!zone.SyncedRecords.Any(record => record.Type == DNSResourceRecordTypes.NS &&
-                                                                             Normalized(record.DomainName.FullName) == zone.Apex))
-                                       {
-                                           var fallbackNS = zone.NS(DefaultTTL);
-                                           secondaryStore.Add(fallbackNS);
-                                           foreach (var ns in fallbackNS)
-                                               Track(ns);
-                                       }
-
-                                       secondaryStore.Add(zone.SyncedRecords);
-                                       foreach (var synced in zone.SyncedRecords)
-                                           Track(synced);
-
-                                       return (Zone: zone, Store: (InMemoryDNSZone?) secondaryStore);
-
-                                   }
-
-                                   var made = MadeBy(zone);
-                                   foreach (var rr in made)
-                                       Track(rr);
-
-                                   return (Zone: zone, Store: (InMemoryDNSZone?) new InMemoryDNSZone().Add(made));
-
-                               }).
-                               ToArray();
+            // Partition records by longest-matching zone (or standalone rest).
+            var ownedByZone = new Dictionary<String, List<IDNSResourceRecord>>(StringComparer.Ordinal);
+            foreach (var zone in orderedZones)
+                ownedByZone[zone.Apex] = [];
 
             var rest      = new InMemoryDNSZone();
             var restNames = new HashSet<String>(StringComparer.Ordinal);
@@ -1654,15 +1920,12 @@ namespace cloud.charging.open.DNSServer
             {
 
                 var name    = Normalized(record.DomainName.FullName);
-                var matched = served.FirstOrDefault(z => z.Zone.Contains(name));
+                var matched = orderedZones.FirstOrDefault(z => z.Contains(name));
 
-                if (matched.Zone is not null)
+                if (matched is not null)
                 {
-                    if (!matched.Zone.IsSecondary)
-                    {
-                        matched.Store?.Add(record);
-                        Track(record);
-                    }
+                    if (!matched.IsSecondary)
+                        ownedByZone[matched.Apex].Add(record);
                 }
                 else
                 {
@@ -1672,6 +1935,121 @@ namespace cloud.charging.open.DNSServer
                 }
 
             }
+
+            var served = orderedZones.Select(zone => {
+
+                if (zone.IsSecondary)
+                {
+
+                    signedCache.Remove(zone.Apex);
+
+                    if (!zone.HasSyncedData)
+                        return (Zone: zone, Store: (InMemoryDNSZone?) null);
+
+                    var soa            = zone.SOA(DefaultTTL);
+                    var secondaryStore = new InMemoryDNSZone().Add([ soa ]);
+                    Track(soa);
+
+                    if (!zone.SyncedRecords.Any(record => record.Type == DNSResourceRecordTypes.NS &&
+                                                          Normalized(record.DomainName.FullName) == zone.Apex))
+                    {
+                        var fallbackNS = zone.NS(DefaultTTL);
+                        secondaryStore.Add(fallbackNS);
+                        foreach (var ns in fallbackNS)
+                            Track(ns);
+                    }
+
+                    secondaryStore.Add(zone.SyncedRecords);
+                    foreach (var synced in zone.SyncedRecords)
+                        Track(synced);
+
+                    return (Zone: zone, Store: (InMemoryDNSZone?) secondaryStore);
+
+                }
+
+                var unsigned = new List<IDNSResourceRecord>();
+                unsigned.AddRange(MadeBy(zone));
+                unsigned.AddRange(ownedByZone[zone.Apex]);
+
+                if (zone.DNSSEC.Enabled && keyStore is not null)
+                {
+
+                    // Include direct child zone delegations (NS + glue) so the signed
+                    // NSEC/NSEC3 chain and AXFR represent delegations accurately (RFC 4035 §2.2).
+                    Zone? OwnerOf(String NormalizedName)
+                        => orderedZones.FirstOrDefault(other => other.Contains(NormalizedName));
+
+                    var delegated = orderedZones.Where(other => other != zone &&
+                                                                zone.Contains(other.Apex) &&
+                                                                OwnerOf(ParentOf(other.Apex)) == zone);
+
+                    foreach (var child in delegated)
+                    {
+                        unsigned.AddRange(child.NS(DefaultTTL));
+                        foreach (var nameServer in child.NameServers.Select(ns => Normalized(ns.FullName)).
+                                                                     Where (ns => child.Contains(ns)))
+                            unsigned.AddRange(records.Where(r => r.Type is DNSResourceRecordTypes.A or DNSResourceRecordTypes.AAAA &&
+                                                                 Normalized(r.DomainName.FullName) == nameServer));
+                    }
+
+                    var (keys, summaries) = keyStore.EnsureKeys(zone.Name, zone.DNSSEC);
+
+                    var fingerprint = String.Join("\n",
+                                          new[] {
+                                              $"serial:{zone.Serial}",
+                                              "keys:" + String.Join(",", summaries.Select(s => $"{s.Role}:{s.Algorithm}:{s.KeyTag}"))
+                                          }.Concat(unsigned.Select(r => $"{DNSZoneRecordIdentity.Of(r)}@{(Int64) r.TimeToLive.TotalSeconds}").
+                                                            OrderBy(s => s, StringComparer.Ordinal)));
+
+                    IReadOnlyList<IDNSResourceRecord> signedRecords;
+
+                    if (!String.Equals(ForceResignApex, zone.Apex, StringComparison.Ordinal) &&
+                        signedCache.TryGetValue(zone.Apex, out var cached) &&
+                        cached.Fingerprint == fingerprint &&
+                        cached.Policy == zone.DNSSEC)
+                    {
+                        signedRecords = cached.SignedRecords;
+                    }
+                    else
+                    {
+                        var signedAt   = now();
+                        var inception  = signedAt.UtcDateTime.AddHours(-1);
+                        var expiration = signedAt.UtcDateTime.Add(zone.DNSSEC.SignatureValidity);
+                        signedRecords  = DNSSECZoneSigner.Sign(
+                                             unsigned,
+                                             zone.Name,
+                                             keys,
+                                             inception,
+                                             expiration,
+                                             zone.DNSSEC.ToNSEC3Parameters()
+                                         );
+
+                        var state = new ZoneDNSSECState(
+                                        Settings:            zone.DNSSEC,
+                                        Signed:              true,
+                                        SignedAt:            signedAt,
+                                        SignaturesExpireAt:  signedAt.Add(zone.DNSSEC.SignatureValidity),
+                                        Keys:                summaries
+                                    );
+
+                        signedCache[zone.Apex] = new SignedZoneCache(fingerprint, zone.DNSSEC, signedRecords, state);
+                    }
+
+                    foreach (var rr in signedRecords)
+                        Track(rr);
+
+                    return (Zone: zone, Store: (InMemoryDNSZone?) new InMemoryDNSZone().Add(signedRecords));
+
+                }
+
+                signedCache.Remove(zone.Apex);
+
+                foreach (var rr in unsigned)
+                    Track(rr);
+
+                return (Zone: zone, Store: (InMemoryDNSZone?) new InMemoryDNSZone().Add(unsigned));
+
+            }).ToArray();
 
             stores           = new Stores(served, rest, restNames);
             servedByIdentity = after;

@@ -323,7 +323,8 @@ namespace cloud.charging.open.DNSServer
         /// </summary>
         private static readonly String[]  KnownKeys = [
             "listen", "port", "udp", "tcp", "defaultTTL", "serveLinkLocal",
-            "forward", "dot", "doh", "rateLimit", "dso", "records", "zones", "ssh", "tsigKeys"
+            "forward", "dot", "doh", "rateLimit", "dso", "dnssecKeysDirectory",
+            "records", "zones", "ssh", "tsigKeys"
         ];
 
         #endregion
@@ -386,6 +387,12 @@ namespace cloud.charging.open.DNSServer
         /// DNS Stateful Operations (RFC 8490) and DNS Push Notifications (RFC 8765).
         /// </summary>
         public DNSDSOSettings                 DSO             { get; init; } = DNSDSOSettings.Default;
+
+        /// <summary>
+        /// Optional directory where DNSSEC private keys are kept; null uses "dnssec"
+        /// beside the configuration file.
+        /// </summary>
+        public String?                        DNSSECKeysDirectory { get; init; }
 
         /// <summary>
         /// The resource records answered with, as zone-file lines.
@@ -615,6 +622,20 @@ namespace cloud.charging.open.DNSServer
 
                 settings = settings with { DSO = dso };
 
+            }
+
+            #endregion
+
+            #region dnssecKeysDirectory
+
+            if (json["dnssecKeysDirectory"] is JToken dnssecDirToken && dnssecDirToken.Type != JTokenType.Null)
+            {
+                if (dnssecDirToken.Type != JTokenType.String || String.IsNullOrWhiteSpace(dnssecDirToken.Value<String>()))
+                {
+                    Error = $"\"dnssecKeysDirectory\" of the \"{SectionName}\" section must be a non-empty directory path.";
+                    return false;
+                }
+                settings = settings with { DNSSECKeysDirectory = dnssecDirToken.Value<String>()!.Trim() };
             }
 
             #endregion
@@ -1726,28 +1747,36 @@ namespace cloud.charging.open.DNSServer
         /// The section as it is written.
         /// </summary>
         public JObject ToJSON()
+        {
 
-            => new (
-                   new JProperty("listen",          TextOf(Listen)),
-                   new JProperty("port",            Port.ToUInt16()),
-                   new JProperty("udp",             UDP),
-                   new JProperty("tcp",             TCP),
-                   new JProperty("defaultTTL",      (Int64) DefaultTTL.TotalSeconds),
-                   new JProperty("serveLinkLocal",  ServeLinkLocal),
-                   new JProperty("forward",         Forward.ToJSON()),
-                   new JProperty("dot",             DoT.ToJSON()),
-                   new JProperty("doh",             DoH.ToJSON()),
-                   new JProperty("rateLimit",       RateLimit.ToJSON()),
-                   new JProperty("dso",             DSO.ToJSON()),
-                   new JProperty("records",         new JArray(Records)),
-                   new JProperty("zones",           new JArray(Zones.Select(zone => zone.ToJSON(IncludeSyncedRecords: false)))),
-                   new JProperty("ssh",             SSHToJSON()),
-                   // The secrets stay in the file: what is said of a key is its name and algorithm.
-                   new JProperty("tsigKeys",        new JArray(TSIGKeys.Select(key => new JObject(
-                                                        new JProperty("name",       key.Name.FullName),
-                                                        new JProperty("algorithm",  key.Algorithm.FullName.TrimEnd('.'))
-                                                    ))))
-               );
+            var json = new JObject(
+                           new JProperty("listen",          TextOf(Listen)),
+                           new JProperty("port",            Port.ToUInt16()),
+                           new JProperty("udp",             UDP),
+                           new JProperty("tcp",             TCP),
+                           new JProperty("defaultTTL",      (Int64) DefaultTTL.TotalSeconds),
+                           new JProperty("serveLinkLocal",  ServeLinkLocal),
+                           new JProperty("forward",         Forward.ToJSON()),
+                           new JProperty("dot",             DoT.ToJSON()),
+                           new JProperty("doh",             DoH.ToJSON()),
+                           new JProperty("rateLimit",       RateLimit.ToJSON()),
+                           new JProperty("dso",             DSO.ToJSON()),
+                           new JProperty("records",         new JArray(Records)),
+                           new JProperty("zones",           new JArray(Zones.Select(zone => zone.ToJSON(IncludeSyncedRecords: false)))),
+                           new JProperty("ssh",             SSHToJSON()),
+                           // The secrets stay in the file: what is said of a key is its name and algorithm.
+                           new JProperty("tsigKeys",        new JArray(TSIGKeys.Select(key => new JObject(
+                                                                new JProperty("name",       key.Name.FullName),
+                                                                new JProperty("algorithm",  key.Algorithm.FullName.TrimEnd('.'))
+                                                            ))))
+                       );
+
+            if (!String.IsNullOrWhiteSpace(DNSSECKeysDirectory))
+                json.Add(new JProperty("dnssecKeysDirectory", DNSSECKeysDirectory));
+
+            return json;
+
+        }
 
         /// <summary>
         /// The "ssh" of the section: whether DNS is answered over SSH, and to whom.

@@ -594,6 +594,9 @@ export const nameServerPage: Page = {
                             ${m.dso === undefined ? nothing : html`
                                 <div class="kv"><span class="k">DSO / Push</span> <span class="v" id="metrics-dso">sessions ${m.dso.activeSessions}, active subscriptions ${m.dso.activeSubscriptions}, accepted ${m.dso.subscribesAccepted}, refused ${m.dso.subscribesRefused}, ended ${m.dso.subscriptionsEnded}, proxy watches ${m.dso.proxyUpstreams}</span></div>
                             `}
+                            ${m.dnssec === undefined ? nothing : html`
+                                <div class="kv"><span class="k">DNSSEC</span> <span class="v" id="metrics-dnssec">signed zones ${m.dnssec.signedZones}, DO=1 queries ${m.dnssec.doQueries}, signed responses ${m.dnssec.signedResponses}</span></div>
+                            `}
                         `}
                     </div>
 

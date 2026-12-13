@@ -1386,6 +1386,94 @@ namespace cloud.charging.open.DNSServer
         #endregion
 
 
+        #region SetZoneDNSSEC / ResignZone / RolloverZoneDNSSEC
+
+        /// <summary>
+        /// Enable, reconfigure, or disable online DNSSEC signing for a primary zone.
+        /// </summary>
+        public RecordsChange SetZoneDNSSEC(String      Name,
+                                           ZoneDNSSEC  Policy,
+                                           String      By)
+        {
+
+            if (!TryParseZoneName(Name, out var zoneName, out var error))
+                return new (error, null, RecordsChangeOutcome.Refused);
+
+            if (!Records.TrySetDNSSEC(zoneName.FullName, Policy, out var updated, out var state, out error, out var notSaved))
+                return new (error, null, notSaved ? RecordsChangeOutcome.NotSaved : RecordsChangeOutcome.Refused);
+
+            var said = Policy.Enabled
+                           ? $"Online DNSSEC signing enabled on {updated!.Name.FullName}: " +
+                             $"{DNSSECSigning.AlgorithmName(Policy.Algorithm)} ({Policy.Algorithm}), " +
+                             $"{(Policy.Denial == DNSSECDenialMode.NSEC3 ? "NSEC3" : "NSEC")}, " +
+                             $"keys: {String.Join(", ", state!.Keys.Select(k => $"{k.Role} {k.KeyTag}"))}; " +
+                             $"serial {updated.Serial}, signatures valid until {state.SignaturesExpireAt:yyyy-MM-dd HH:mm} UTC."
+                           : $"Online DNSSEC signing disabled on {updated!.Name.FullName}; serial {updated.Serial}.";
+
+            Log.Notice($"{said} ({By})", "dnsserver", "dnssec");
+
+            var note = Policy.Enabled && state!.Keys.Count > 0
+                           ? "Publish DS record(s) in the parent zone: " +
+                             String.Join(" ; ", state.Keys.Where(k => k.Role is "KSK" or "CSK").Select(k => k.DSSha256))
+                           : null;
+
+            return new (said, note, RecordsChangeOutcome.Changed);
+
+        }
+
+        /// <summary>
+        /// Force an immediate re-sign of a DNSSEC-enabled primary zone.
+        /// </summary>
+        public RecordsChange ResignZone(String  Name,
+                                        String  By)
+        {
+
+            if (!TryParseZoneName(Name, out var zoneName, out var error))
+                return new (error, null, RecordsChangeOutcome.Refused);
+
+            if (!Records.TryResignZone(zoneName.FullName, out var updated, out var state, out error, out var notSaved))
+                return new (error, null, notSaved ? RecordsChangeOutcome.NotSaved : RecordsChangeOutcome.Refused);
+
+            var said = $"Re-signed DNSSEC zone {updated!.Name.FullName}: serial {updated.Serial}, " +
+                       $"signatures valid until {state!.SignaturesExpireAt:yyyy-MM-dd HH:mm} UTC.";
+
+            Log.Notice($"{said} ({By})", "dnsserver", "dnssec");
+
+            return new (said, null, RecordsChangeOutcome.Changed);
+
+        }
+
+        /// <summary>
+        /// Rotate ZSK, KSK, or all active signing keys of a DNSSEC-enabled primary zone.
+        /// </summary>
+        public RecordsChange RolloverZoneDNSSEC(String              Name,
+                                                DNSSECRolloverRole  Role,
+                                                String              By)
+        {
+
+            if (!TryParseZoneName(Name, out var zoneName, out var error))
+                return new (error, null, RecordsChangeOutcome.Refused);
+
+            if (!Records.TryRolloverDNSSEC(zoneName.FullName, Role, out var updated, out var state, out error, out var notSaved))
+                return new (error, null, notSaved ? RecordsChangeOutcome.NotSaved : RecordsChangeOutcome.Refused);
+
+            var said = $"Rolled over {Role} DNSSEC key(s) on {updated!.Name.FullName}: " +
+                       $"active keys {String.Join(", ", state!.Keys.Select(k => $"{k.Role} {k.KeyTag}"))}; " +
+                       $"serial {updated.Serial}.";
+
+            Log.Notice($"{said} ({By})", "dnsserver", "dnssec");
+
+            var note = Role is DNSSECRolloverRole.KSK or DNSSECRolloverRole.All || updated.DNSSEC.SingleKey
+                           ? "Update DS record(s) in the parent zone: " +
+                             String.Join(" ; ", state.Keys.Where(k => k.Role is "KSK" or "CSK").Select(k => k.DSSha256))
+                           : null;
+
+            return new (said, note, RecordsChangeOutcome.Changed);
+
+        }
+
+        #endregion
+
         #region RecordsJSON()
 
         /// <summary>
@@ -1411,10 +1499,12 @@ namespace cloud.charging.open.DNSServer
                         var now  = DateTimeOffset.UtcNow;
                         var json = zone.ToJSON(IncludeSyncedRecords: false);
 
+                        json.Remove("dnssec");
                         json.Add(new JProperty("role",                    zone.IsSecondary ? "secondary" : "primary"));
                         json.Add(new JProperty("expired",                 zone.IsExpired(now)));
                         json.Add(new JProperty("transferredRecordCount",  zone.IsSecondary ? zone.SyncedRecords.Count : null));
                         json.Add(new JProperty("syncStatus",              zone.IsSecondary ? Synchronizer.StatusOf(zone.Apex)?.ToJSON() : null));
+                        json.Add(new JProperty("dnssec",                  Records.DNSSECStateOf(zone).ToJSON()));
                         json.Add(new JProperty("records",                 new JArray(Records.MadeBy(zone).Select(RecordJSON))));
                         json.Add(new JProperty("note",                    CombineNotes(WithoutAddressNote(zone), LinkLocalNote(zone.Name))));
                         json.Add(new JProperty("lastTransfer",            Transfers.LastTransfers.TryGetValue(zone.Apex, out var transfer)

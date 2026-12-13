@@ -159,6 +159,11 @@ export interface DNSMetrics {
         subscriptionsEnded:    number;
         proxyUpstreams:        number;
     };
+    dnssec?: {
+        signedZones:           number;
+        doQueries:             number;
+        signedResponses:       number;
+    };
 }
 
 /** How the name server stands: GET /dnsServer. */
@@ -416,17 +421,63 @@ export interface ZoneNotify {
     tries:     number;
 }
 
+/** Public metadata of one active DNSSEC signing key (private keys never leave disk). */
+export interface DNSSECKeySummary {
+    role:           string;
+    keyTag:         number;
+    algorithm:      number;
+    algorithmName:  string;
+    flags:          number;
+    createdAt:      string;
+    dnskey:         string;
+    dsSha256:       string;
+    dsSha384:       string;
+}
+
+/** Per-zone DNSSEC online signing status and policy. */
+export interface ZoneDNSSECState {
+    enabled:             boolean;
+    algorithm:           number;
+    algorithmName:       string;
+    denial:              'nsec' | 'nsec3';
+    nsec3Iterations:     number;
+    nsec3Salt:           string;
+    nsec3OptOut:         boolean;
+    signatureValidity:   number;
+    resignBefore:        number;
+    singleKey:           boolean;
+    signed:              boolean;
+    signedAt:            string | null;
+    signaturesExpireAt:  string | null;
+    keys:                DNSSECKeySummary[];
+}
+
 /** A zone as GET /dnsServer/zones lists it: with the SOA and NS records it makes, and what it lacks to be found. */
 export interface ListedZone extends Zone {
     role?:                   'primary' | 'secondary';
     expired?:                boolean;
     transferredRecordCount?: number | null;
     syncStatus?:             SecondarySyncStatus | null;
+    dnssec?:                 ZoneDNSSECState;
     records:                 ResourceRecord[];
     /** Which of its name servers are in it and have no address yet - or null. */
     note:                    string | null;
     lastTransfer:            ZoneTransfer | null;
     notified:                ZoneNotify[];
+}
+
+/** Runtime DNSSEC signing policy change for a primary zone: PUT /dnsServer/zones/dnssec. */
+export interface ZoneDNSSECChange {
+    name:                string;
+    enabled?:            boolean;
+    algorithm?:          number | string;
+    denial?:             'nsec' | 'nsec3';
+    nsec3Iterations?:    number;
+    nsec3Salt?:          string;
+    nsec3OptOut?:        boolean;
+    signatureValidity?:  number | string;
+    resignBefore?:       number | string;
+    singleKey?:          boolean;
 }
 
 /** Whom a zone is transferred to: PUT /dnsServer/zones/transfer - each list the whole of it, each left out as it is. */
@@ -604,6 +655,9 @@ export const api = {
         setSOA:        (soa: ZoneSOAChange)           => request<ZonesChanged>       ('PUT',    '/dnsServer/zones/soa', soa),
         setPrimaries:  (change: ZonePrimariesChange)  => request<ZonesChanged>       ('PUT',    '/dnsServer/zones/primaries', change),
         refreshZone:   (name: string, force = false)  => request<ZonesChanged>       ('POST',   '/dnsServer/zones/refresh', { name, force }),
+        setDNSSEC:     (change: ZoneDNSSECChange)     => request<ZonesChanged>       ('PUT',    '/dnsServer/zones/dnssec', change),
+        resignZone:    (name: string)                 => request<ZonesChanged>       ('POST',   '/dnsServer/zones/dnssec/resign', { name }),
+        rolloverZone:  (name: string, role: 'zsk' | 'ksk' | 'all' = 'zsk') => request<ZonesChanged> ('POST', '/dnsServer/zones/dnssec/rollover', { name, role }),
         ssh:           ()                             => request<DNSOverSSH>         ('GET',    '/dnsServer/ssh'),
         setSSH:        (change: SSHChange)            => request<DNSOverSSH>         ('PUT',    '/dnsServer/ssh', change)
     }

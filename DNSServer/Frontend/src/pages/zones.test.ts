@@ -37,6 +37,7 @@ interface Kept {
     notify?:        string[];
     lastTransfer?:  unknown;
     notified?:      unknown[];
+    dnssec?:        Record<string, unknown>;
 }
 
 let zones: Kept[] = [];
@@ -82,7 +83,13 @@ function asZone(Zone: Kept): Record<string, unknown> {
         transferKeys:  Zone.transferKeys ?? [],
         notify:        Zone.notify       ?? [],
         lastTransfer:  Zone.lastTransfer ?? null,
-        notified:      Zone.notified     ?? []
+        notified:      Zone.notified     ?? [],
+        dnssec:        Zone.dnssec       ?? {
+                           enabled: false, algorithm: 13, algorithmName: 'ECDSAP256SHA256',
+                           denial: 'nsec3', nsec3Iterations: 0, nsec3Salt: '', nsec3OptOut: false,
+                           signatureValidity: 2592000, resignBefore: 604800, singleKey: false,
+                           signed: false, signedAt: null, signaturesExpireAt: null, keys: []
+                       }
     };
 
 }
@@ -148,6 +155,45 @@ function dnsServer({ method, path, body }: Asked): unknown {
 
         return { said: `Transferred ${sent.name} (serial 2026112605).`, note: null, zones: zones.map(asZone) };
 
+    }
+
+    if (method === 'PUT' && path === '/dnsServer/zones/dnssec') {
+
+        const sent = body as { name: string; enabled: boolean; algorithm?: number; denial?: 'nsec' | 'nsec3'; singleKey?: boolean; signatureValidity?: number; resignBefore?: number };
+        const alg  = sent.algorithm ?? 13;
+        const name = sent.name;
+
+        zones = zones.map(zone => zone.name === name
+                                      ? {
+                                            ...zone,
+                                            serial: (zone.serial ?? 2026112500) + 1,
+                                            dnssec: {
+                                                enabled: sent.enabled, algorithm: alg, algorithmName: alg === 15 ? 'ED25519' : 'ECDSAP256SHA256',
+                                                denial: sent.denial ?? 'nsec3', nsec3Iterations: 0, nsec3Salt: '', nsec3OptOut: false,
+                                                signatureValidity: sent.signatureValidity ?? 2592000, resignBefore: sent.resignBefore ?? 604800,
+                                                singleKey: sent.singleKey ?? false,
+                                                signed: sent.enabled, signedAt: sent.enabled ? '2026-12-13T12:00:00Z' : null,
+                                                signaturesExpireAt: sent.enabled ? '2027-01-12T12:00:00Z' : null,
+                                                keys: sent.enabled ? [
+                                                    { role: 'KSK', keyTag: 12345, algorithm: alg, algorithmName: alg === 15 ? 'ED25519' : 'ECDSAP256SHA256', flags: 257, createdAt: '2026-12-13T12:00:00Z', dnskey: `${name} 3600 IN DNSKEY 257 3 ${alg} AAA`, dsSha256: `${name} 3600 IN DS 12345 ${alg} 2 DEADBEEF`, dsSha384: `${name} 3600 IN DS 12345 ${alg} 4 CAFEBABE` },
+                                                    { role: 'ZSK', keyTag: 54321, algorithm: alg, algorithmName: alg === 15 ? 'ED25519' : 'ECDSAP256SHA256', flags: 256, createdAt: '2026-12-13T12:00:00Z', dnskey: `${name} 3600 IN DNSKEY 256 3 ${alg} BBB`, dsSha256: `${name} 3600 IN DS 54321 ${alg} 2 0000`, dsSha384: `${name} 3600 IN DS 54321 ${alg} 4 0000` }
+                                                ] : []
+                                            }
+                                        }
+                                      : zone);
+
+        return { said: `Online DNSSEC signing ${sent.enabled ? 'enabled' : 'disabled'} on ${name}.`, note: null, zones: zones.map(asZone) };
+
+    }
+
+    if (method === 'POST' && path === '/dnsServer/zones/dnssec/resign') {
+        const sent = body as { name: string };
+        return { said: `Re-signed DNSSEC zone ${sent.name}.`, note: null, zones: zones.map(asZone) };
+    }
+
+    if (method === 'POST' && path === '/dnsServer/zones/dnssec/rollover') {
+        const sent = body as { name: string; role: string };
+        return { said: `Rolled over ${sent.role.toUpperCase()} DNSSEC key(s) on ${sent.name}.`, note: null, zones: zones.map(asZone) };
     }
 
     if (path !== '/dnsServer/zones')
@@ -439,6 +485,36 @@ describe('the zones', () => {
             'ADD /dnsServer/zones',
             'PUT /dnsServer/zones/primaries',
             'POST /dnsServer/zones/refresh'
+        ]);
+
+    });
+
+    it('enables DNSSEC online signing, shows DS records, and triggers re-sign and rollover', async () => {
+
+        zones = [ { name: 'example.org.', nameServers: [ 'ns1.example.org.' ] } ];
+
+        const root = await open(zonesPage, '/dnsServer/zones', mayEdit,
+                                dnsServer, root => root.querySelector('#zone-dnssec') !== null);
+
+        root.querySelector<HTMLInputElement>('#zone-dnssec input[name="enabled"]')!.checked = true;
+        change(field<HTMLSelectElement>(root, '#zone-dnssec', 'algorithm'), '15');
+        submit(root, '#zone-dnssec');
+
+        await until(() => root.querySelector('#zone-dnssec-keys') !== null, 'DNSSEC keys table not drawn');
+
+        assert.match(root.querySelector('#zone-dnssec-keys')!.textContent!.replace(/\s+/g, ' '), /KSK 12345 ED25519 \(15\).*DS 12345 15 2 DEADBEEF/);
+        assert.match(root.querySelector('[data-zone-dnssec="example.org."]')!.textContent!, /DNSSEC signed: ED25519 \(15\), NSEC3/);
+
+        root.querySelector<HTMLButtonElement>('#dnssec-resign')!.click();
+        await until(() => /Re-signed DNSSEC zone/.test(root.querySelector('#zone-dnssec-note')!.textContent!), 'resign note not shown');
+
+        root.querySelector<HTMLButtonElement>('#dnssec-rollover-zsk')!.click();
+        await until(() => /Rolled over ZSK/.test(root.querySelector('#zone-dnssec-note')!.textContent!), 'rollover note not shown');
+
+        assert.deepEqual(sent().map(s => `${s.method} ${s.path}`), [
+            'PUT /dnsServer/zones/dnssec',
+            'POST /dnsServer/zones/dnssec/resign',
+            'POST /dnsServer/zones/dnssec/rollover'
         ]);
 
     });

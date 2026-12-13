@@ -191,6 +191,12 @@ namespace cloud.charging.open.DNSServer
         public IReadOnlyList<IDNSResourceRecord>    SyncedRecords  { get; init; } = [];
 
         /// <summary>
+        /// Online DNSSEC signing policy for a primary zone (RFC 4035 / RFC 5155).
+        /// Private keys are stored separately in <see cref="DNSSECKeyStore"/>.
+        /// </summary>
+        public ZoneDNSSEC                           DNSSEC         { get; init; } = ZoneDNSSEC.Disabled;
+
+        /// <summary>
         /// Whether this zone is a secondary zone pulled from <see cref="Primaries"/>.
         /// </summary>
         public Boolean                              IsSecondary
@@ -479,7 +485,7 @@ namespace cloud.charging.open.DNSServer
             var where = $"The zone {name.FullName}";
 
             String[] knownKeys = [ "name", "nameServers", "hostmaster", "serial", "refresh", "retry", "expire", "minimum",
-                                   "transfer", "transferKeys", "notify",
+                                   "transfer", "transferKeys", "notify", "dnssec",
                                    "primaries", "primaryKey", "syncedAt", "soaTTL", "syncedRecords" ];
 
             foreach (var property in json.Properties())
@@ -677,6 +683,24 @@ namespace cloud.charging.open.DNSServer
                 return false;
             }
 
+            var dnssec = ZoneDNSSEC.Disabled;
+
+            if (json["dnssec"] is JToken dnssecToken && dnssecToken.Type != JTokenType.Null)
+            {
+
+                if (!ZoneDNSSEC.TryParse(dnssecToken, where, out var parsedDNSSEC, out Error))
+                    return false;
+
+                if (primaries.Count > 0 && parsedDNSSEC.Enabled)
+                {
+                    Error = $"{where}: \"dnssec.enabled\" cannot be set on a secondary zone (signed records transferred from the primary are served as received).";
+                    return false;
+                }
+
+                dnssec = parsedDNSSEC;
+
+            }
+
             zone = zone with {
                        Serial         = primaries.Count > 0 && json["serial"] is null ? 0u : zone.Serial,
                        Transfer       = [ .. transfer.Select(network => network!.Value) ],
@@ -686,7 +710,8 @@ namespace cloud.charging.open.DNSServer
                        PrimaryKey     = primaryKey,
                        SyncedAt       = primaries.Count > 0 ? syncedAt : null,
                        SOATTL         = primaries.Count > 0 ? soaTTL   : null,
-                       SyncedRecords  = primaries.Count > 0 ? syncedRecords : []
+                       SyncedRecords  = primaries.Count > 0 ? syncedRecords : [],
+                       DNSSEC         = primaries.Count > 0 ? ZoneDNSSEC.Disabled : dnssec
                    };
 
             #endregion
@@ -791,6 +816,9 @@ namespace cloud.charging.open.DNSServer
                            new JProperty("transferKeys",  new JArray(TransferKeys.Select(key      => key.FullName))),
                            new JProperty("notify",        new JArray(Notify.      Select(endPoint => TextOf(endPoint))))
                        );
+
+            if (!IsSecondary && DNSSEC.Enabled)
+                json.Add(new JProperty("dnssec", DNSSEC.ToConfigJSON()));
 
             if (IsSecondary)
             {

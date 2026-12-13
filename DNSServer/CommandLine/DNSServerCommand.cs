@@ -144,6 +144,7 @@ namespace cloud.charging.open.DNSServer.CommandLine
                                               $"DNS Push {(node.Settings.DSO.Push ? $"on ({(node.Settings.DSO.PushOverTCP ? "DoT/SSH/TCP" : "DoT/SSH")}{(node.Settings.DSO.PushProxy ? ", proxy on" : "")})" : "off")}, " +
                                               $"{node.Server.ActiveDSOSessions} session(s), {node.Server.ActiveDNSPushSubscriptions} subscription(s) - see '{CommandName} dso'"
                                             : "switched off")}",
+                    $"DNSSEC          {node.Records.SignedZoneCount} signed zone(s), {node.Metrics.DNSSECDOQueries} DO=1 query(s), {node.Metrics.DNSSECSignedResponses} signed response(s) - see '{ZonesCommand.CommandName} dnssec <zone>'",
                     $"answered        {node.ResponsesSent} response(s) to {node.RequestsReceived} request(s) - '{CommandName} metrics' shows details"
                 ];
 
@@ -192,13 +193,15 @@ namespace cloud.charging.open.DNSServer.CommandLine
                 var metrics      = node.Metrics.ToJSON(node.Server.ActiveStreamConnections,
                                                        node.Server.ActiveDSOSessions,
                                                        node.Server.ActiveDNSPushSubscriptions,
-                                                       node.ServerPushProxy?.Names ?? 0);
+                                                       node.ServerPushProxy?.Names ?? 0,
+                                                       node.Records.SignedZoneCount);
                 var byTransport  = (Newtonsoft.Json.Linq.JObject) metrics["byTransport"]!;
                 var byType       = (Newtonsoft.Json.Linq.JObject) metrics["byQueryType"]!;
                 var byCode       = (Newtonsoft.Json.Linq.JObject) metrics["byResponseCode"]!;
                 var answering    = (Newtonsoft.Json.Linq.JObject) metrics["answering"]!;
                 var rl           = (Newtonsoft.Json.Linq.JObject) metrics["rateLimit"]!;
                 var dsoMetrics   = (Newtonsoft.Json.Linq.JObject) metrics["dso"]!;
+                var dnssecMetrics = (Newtonsoft.Json.Linq.JObject) metrics["dnssec"]!;
 
                 String TransportLine(String Key, String Label)
                     => $"{Label,-8} {byTransport[Key]?["requests"]} request(s), {byTransport[Key]?["responses"]} response(s)";
@@ -210,7 +213,8 @@ namespace cloud.charging.open.DNSServer.CommandLine
                     $"response codes  {(byCode.Properties().Any() ? String.Join(", ", byCode.Properties().Select(p => $"{p.Name}: {p.Value}")) : "none yet")}",
                     $"answering       authoritative {answering["authoritative"]}, forwarded {answering["forwarded"]} (failures {answering["forwardFailures"]}), NODATA {answering["noData"]}, truncated {answering["truncated"]}, transfers {answering["transfers"]}, NOTIFY {answering["notifiesReceived"]}",
                     $"rate limiting   UDP dropped {rl["dropped"]}, UDP slipped {rl["slipped"]}, TCP rejected {rl["tcpRejected"]}, active TCP/DoT streams {rl["activeTCPConnections"]}",
-                    $"DSO / Push      active sessions {dsoMetrics["activeSessions"]}, active subscriptions {dsoMetrics["activeSubscriptions"]}, accepted {dsoMetrics["subscribesAccepted"]}, refused {dsoMetrics["subscribesRefused"]}, ended {dsoMetrics["subscriptionsEnded"]}, upstream watches {dsoMetrics["proxyUpstreams"]}"
+                    $"DSO / Push      active sessions {dsoMetrics["activeSessions"]}, active subscriptions {dsoMetrics["activeSubscriptions"]}, accepted {dsoMetrics["subscribesAccepted"]}, refused {dsoMetrics["subscribesRefused"]}, ended {dsoMetrics["subscriptionsEnded"]}, upstream watches {dsoMetrics["proxyUpstreams"]}",
+                    $"DNSSEC          signed zones {dnssecMetrics["signedZones"]}, DO=1 queries {dnssecMetrics["doQueries"]}, signed responses {dnssecMetrics["signedResponses"]}"
                 ];
 
             }

@@ -230,7 +230,8 @@ describe('the name server', () => {
                 byResponseCode: { NOERROR: 13, NXDOMAIN: 2 },
                 answering:      { authoritative: 12, forwarded: 2, forwardFailures: 1, noData: 1, truncated: 2, transfers: 1, notifiesReceived: 3 },
                 rateLimit:      { dropped: 3, slipped: 2, tcpRejected: 1, activeTCPConnections: 2 },
-                dso:            { activeSessions: 2, activeSubscriptions: 1, subscribesAccepted: 5, subscribesRefused: 1, subscriptionsEnded: 4, proxyUpstreams: 1 }
+                dso:            { activeSessions: 2, activeSubscriptions: 1, subscribesAccepted: 5, subscribesRefused: 1, subscriptionsEnded: 4, proxyUpstreams: 1 },
+                dnssec:         { signedZones: 2, doQueries: 9, signedResponses: 7 }
             }
         };
 
@@ -243,6 +244,7 @@ describe('the name server', () => {
         assert.match(root.querySelector('#metrics-answering')!.textContent!,   /authoritative 12, forwarded 2 \(1 failed\), NODATA 1, truncated 2, transfers 1, NOTIFY 3/);
         assert.match(root.querySelector('#metrics-ratelimit')!.textContent!,   /UDP dropped 3, slipped 2, TCP rejected 1, active TCP\/DoT streams 2/);
         assert.match(root.querySelector('#metrics-dso')!.textContent!,         /sessions 2, active subscriptions 1, accepted 5, refused 1, ended 4, proxy watches 1/);
+        assert.match(root.querySelector('#metrics-dnssec')!.textContent!,      /signed zones 2, DO=1 queries 9, signed responses 7/);
         assert.match(root.querySelector('#dso-subscriptions')!.textContent!.replace(/\s+/g, ' '),   /cs001 www\.example\.org\. A/);
         assert.match(root.querySelector('#dso-proxy-upstreams')!.textContent!.replace(/\s+/g, ' '), /partner\.example\.net\. A Polling 1/);
 

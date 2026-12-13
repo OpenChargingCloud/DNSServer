@@ -774,6 +774,60 @@ namespace cloud.charging.open.DNSServer.Tests
 
         #endregion
 
+        #region DNSSECOnlineSigningIsManagedOverTheJSONAPI()
+
+        [Test]
+        public async Task DNSSECOnlineSigningIsManagedOverTheJSONAPI()
+        {
+
+            using var http = await SignedIn();
+
+            var (zoneAdded, _) = await Send(http, ADD, "api/v1/dnsServer/zones",
+                                            new JObject(new JProperty("name", "sec.example.org")));
+
+            var (enabled, enableBody) = await Send(http, HttpMethod.Put, "api/v1/dnsServer/zones/dnssec",
+                                                   new JObject(new JProperty("name",      "sec.example.org."),
+                                                               new JProperty("enabled",   true),
+                                                               new JProperty("algorithm", 13),
+                                                               new JProperty("denial",    "nsec3")));
+
+            var zoneAfterEnable = enableBody["zones"]!.First(z => z["name"]!.Value<String>() == "sec.example.org.");
+            var kskBefore       = zoneAfterEnable["dnssec"]!["keys"]!.First(k => k["role"]!.Value<String>() == "KSK")["keyTag"]!.Value<Int32>();
+            var zskBefore       = zoneAfterEnable["dnssec"]!["keys"]!.First(k => k["role"]!.Value<String>() == "ZSK")["keyTag"]!.Value<Int32>();
+
+            var (resigned, resignBody) = await Send(http, HttpMethod.Post, "api/v1/dnsServer/zones/dnssec/resign",
+                                                    new JObject(new JProperty("name", "sec.example.org.")));
+
+            var (rolled, rollBody) = await Send(http, HttpMethod.Post, "api/v1/dnsServer/zones/dnssec/rollover",
+                                                new JObject(new JProperty("name", "sec.example.org."),
+                                                            new JProperty("role", "zsk")));
+
+            var zoneAfterRoll = rollBody["zones"]!.First(z => z["name"]!.Value<String>() == "sec.example.org.");
+            var kskAfter      = zoneAfterRoll["dnssec"]!["keys"]!.First(k => k["role"]!.Value<String>() == "KSK")["keyTag"]!.Value<Int32>();
+            var zskAfter      = zoneAfterRoll["dnssec"]!["keys"]!.First(k => k["role"]!.Value<String>() == "ZSK")["keyTag"]!.Value<Int32>();
+
+            // RFC 8624 §3.1 forbids RSA/SHA-1 (algorithm 5) for new signatures.
+            var (badAlg, badAlgBody) = await Send(http, HttpMethod.Put, "api/v1/dnsServer/zones/dnssec",
+                                                  new JObject(new JProperty("name",      "sec.example.org."),
+                                                              new JProperty("enabled",   true),
+                                                              new JProperty("algorithm", 5)));
+
+            Assert.Multiple(() => {
+                Assert.That(zoneAdded,                                                    Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(enabled,                                                      Is.EqualTo(HttpStatusCode.OK), enableBody.ToString());
+                Assert.That(zoneAfterEnable["dnssec"]!["signed"]!.Value<Boolean>(),       Is.True);
+                Assert.That(enableBody.ToString(),                                        Does.Not.Contain("privateKey"));
+                Assert.That(resigned,                                                     Is.EqualTo(HttpStatusCode.OK), resignBody.ToString());
+                Assert.That(rolled,                                                       Is.EqualTo(HttpStatusCode.OK), rollBody.ToString());
+                Assert.That(kskAfter,                                                     Is.EqualTo(kskBefore), "ZSK rollover must keep KSK unchanged");
+                Assert.That(zskAfter,                                                     Is.Not.EqualTo(zskBefore), "ZSK rollover must generate a new ZSK");
+                Assert.That(badAlg,                                                       Is.EqualTo(HttpStatusCode.BadRequest), badAlgBody.ToString());
+            });
+
+        }
+
+        #endregion
+
     }
 
 }

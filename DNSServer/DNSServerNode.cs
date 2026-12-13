@@ -223,6 +223,16 @@ namespace cloud.charging.open.DNSServer
             => InheritedUDPSockets.Count + InheritedTCPSockets.Count > 0;
 
         /// <summary>
+        /// Persistent on-disk store for per-zone DNSSEC private signing keys.
+        /// </summary>
+        public DNSSECKeyStore     DNSSECKeys   { get; }
+
+        /// <summary>
+        /// Periodic background worker that refreshes DNSSEC signatures before expiry.
+        /// </summary>
+        public DNSSECResigner     Resigner     { get; }
+
+        /// <summary>
         /// The records answered with.
         /// </summary>
         public ResourceRecords    Records      { get; }
@@ -485,7 +495,16 @@ namespace cloud.charging.open.DNSServer
                 throw new InvalidOperationException($"'{this.ConfigFile.Path}': \"records\" of the \"{DNSServerSettings.SectionName}\" section: {recordsError} " +
                                                     $"Repair or remove the record and start again.");
 
-            this.Records = new ResourceRecords(Settings.DefaultTTL, WriteRecords) {
+            var configDirectory = Path.GetDirectoryName(Path.GetFullPath(this.ConfigFile.Path)) ?? Environment.CurrentDirectory;
+            var dnssecDirectory = String.IsNullOrWhiteSpace(Settings.DNSSECKeysDirectory)
+                                      ? Path.Combine(configDirectory, "dnssec")
+                                      : Path.IsPathRooted(Settings.DNSSECKeysDirectory)
+                                            ? Settings.DNSSECKeysDirectory
+                                            : Path.Combine(configDirectory, Settings.DNSSECKeysDirectory);
+
+            this.DNSSECKeys = new DNSSECKeyStore(dnssecDirectory, Settings.DefaultTTL);
+
+            this.Records = new ResourceRecords(Settings.DefaultTTL, WriteRecords, KeyStore: this.DNSSECKeys) {
                                ForwardUnheldNames = Settings.Forward.Enabled
                            };
 
@@ -535,6 +554,9 @@ namespace cloud.charging.open.DNSServer
 
             this.Synchronizer    = new ZoneSynchronizer(Records, () => Settings.TSIGKeys);
             this.Synchronizer.OnNotice      += (level, message) => this.Log.Log(level, message, "dnsserver", "secondary");
+
+            this.Resigner        = new DNSSECResigner(Records);
+            this.Resigner.OnNotice          += (level, message) => this.Log.Log(level, message, "dnsserver", "dnssec");
 
             this.Transfers.OnSecondaryNotified += (zone, sender, hintedSerial) => {
                 if (IsServing)
@@ -1661,6 +1683,9 @@ namespace cloud.charging.open.DNSServer
             // Start pulling any configured secondary zones from their primaries.
             Synchronizer.Start();
 
+            // Start automatic background DNSSEC re-signing before signature expiry.
+            Resigner.Start();
+
             if (Settings.SSHEnabled)
             {
                 if (SSHEnabled)
@@ -1727,6 +1752,7 @@ namespace cloud.charging.open.DNSServer
 
             Notifier.Dispose();
             Synchronizer.Dispose();
+            Resigner.Dispose();
 
             await serverLifecycleGate.WaitAsync().ConfigureAwait(false);
 
@@ -1741,6 +1767,8 @@ namespace cloud.charging.open.DNSServer
             {
                 serverLifecycleGate.Release();
             }
+
+            DNSSECKeys.Dispose();
 
             await base.OnStopping().ConfigureAwait(false);
 
@@ -1895,7 +1923,8 @@ namespace cloud.charging.open.DNSServer
                    new JProperty("metrics",           Metrics.ToJSON(Server.ActiveStreamConnections,
                                                                      Server.ActiveDSOSessions,
                                                                      Server.ActiveDNSPushSubscriptions,
-                                                                     serverPushProxy?.Names ?? 0)),
+                                                                     serverPushProxy?.Names ?? 0,
+                                                                     Records.SignedZoneCount)),
                    new JProperty("ssh",               new JObject(
                        new JProperty("enabled",           Settings.SSHEnabled),
                        new JProperty("served",            DNSOverSSH),

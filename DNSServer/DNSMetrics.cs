@@ -72,6 +72,8 @@ namespace cloud.charging.open.DNSServer
         private Int64  dsoSubscribesAccepted;
         private Int64  dsoSubscribesRefused;
         private Int64  dsoSubscriptionsEnded;
+        private Int64  dnssecDOQueries;
+        private Int64  dnssecSignedResponses;
 
         #endregion
 
@@ -90,6 +92,8 @@ namespace cloud.charging.open.DNSServer
         public Int64 DSOSubscribesAccepted  => Interlocked.Read(ref dsoSubscribesAccepted);
         public Int64 DSOSubscribesRefused   => Interlocked.Read(ref dsoSubscribesRefused);
         public Int64 DSOSubscriptionsEnded  => Interlocked.Read(ref dsoSubscriptionsEnded);
+        public Int64 DNSSECDOQueries        => Interlocked.Read(ref dnssecDOQueries);
+        public Int64 DNSSECSignedResponses  => Interlocked.Read(ref dnssecSignedResponses);
 
         #endregion
 
@@ -108,6 +112,9 @@ namespace cloud.charging.open.DNSServer
                 var box      = queryTypes.GetOrAdd(typeName, _ => new CounterBox());
                 Interlocked.Increment(ref box.Value);
             }
+
+            if (Request.AdditionalRRs.OfType<OPT>().Any(opt => opt.DnssecOK))
+                Interlocked.Increment(ref dnssecDOQueries);
 
         }
 
@@ -133,6 +140,13 @@ namespace cloud.charging.open.DNSServer
                 !Response.AnswerRRs.Any(rr => rr is not OPT))
             {
                 Interlocked.Increment(ref noDataResponses);
+            }
+
+            if (Response.AnswerRRs.Any(rr => rr is RRSIG or NSEC or NSEC3) ||
+                Response.AuthorityRRs.Any(rr => rr is RRSIG or NSEC or NSEC3) ||
+                Response.AdditionalRRs.Any(rr => rr is RRSIG))
+            {
+                Interlocked.Increment(ref dnssecSignedResponses);
             }
 
         }
@@ -215,7 +229,8 @@ namespace cloud.charging.open.DNSServer
         public JObject ToJSON(Int32 ActiveTCPConnections,
                               Int32 ActiveDSOSessions          = 0,
                               Int32 ActiveDNSPushSubscriptions = 0,
-                              Int32 PushProxyUpstreams         = 0)
+                              Int32 PushProxyUpstreams         = 0,
+                              Int32 SignedZones                = 0)
 
             => new (
                    new JProperty("byTransport", new JObject(
@@ -263,6 +278,11 @@ namespace cloud.charging.open.DNSServer
                        new JProperty("subscribesRefused",     DSOSubscribesRefused),
                        new JProperty("subscriptionsEnded",    DSOSubscriptionsEnded),
                        new JProperty("proxyUpstreams",        PushProxyUpstreams)
+                   )),
+                   new JProperty("dnssec", new JObject(
+                       new JProperty("signedZones",           SignedZones),
+                       new JProperty("doQueries",             DNSSECDOQueries),
+                       new JProperty("signedResponses",       DNSSECSignedResponses)
                    ))
                );
 

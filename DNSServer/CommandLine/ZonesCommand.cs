@@ -72,6 +72,7 @@ namespace cloud.charging.open.DNSServer.CommandLine
         private static readonly String[] NameServers  = [ "nameServers", "ns" ];
         private static readonly String[] Primaries    = [ "primaries" ];
         private static readonly String[] Refresh      = [ "refresh", "sync" ];
+        private static readonly String[] DNSSEC       = [ "dnssec" ];
 
         /// <summary>
         /// What is set of a zone's transfers, and how it is typed.
@@ -91,14 +92,15 @@ namespace cloud.charging.open.DNSServer.CommandLine
                            : [];
 
             if (Arguments.Length == 2)
-                return ((String[]) [ "add", "addSecondary", "remove", "soa", "nameServers", "primaries", "refresh", .. Transfers ]).
+                return ((String[]) [ "add", "addSecondary", "remove", "soa", "nameServers", "primaries", "refresh", "dnssec", .. Transfers ]).
                            Where (sub => sub.StartsWith(Arguments[1], StringComparison.OrdinalIgnoreCase)).
                            Select(sub => SuggestionResponse.ParameterCompleted($"{CommandName} {sub}"));
 
             // The zones there are, for the one to take away or change.
             if (Arguments.Length == 3 &&
                 (Is(Arguments[1], Remove) || Is(Arguments[1], Transfers) || Is(Arguments[1], SOA) ||
-                 Is(Arguments[1], NameServers) || Is(Arguments[1], Primaries) || Is(Arguments[1], Refresh)))
+                 Is(Arguments[1], NameServers) || Is(Arguments[1], Primaries) || Is(Arguments[1], Refresh) ||
+                 Is(Arguments[1], DNSSEC)))
                 return cli.DNSServer.Records.Zones.
                            Select(zone => zone.Name.FullName).
                            Where (name => name.StartsWith(Arguments[2], StringComparison.OrdinalIgnoreCase)).
@@ -136,6 +138,9 @@ namespace cloud.charging.open.DNSServer.CommandLine
 
             if (Arguments.Length >= 2 && Is(Arguments[1], Refresh))
                 return await RefreshedAsync(Arguments, CancellationToken).ConfigureAwait(false);
+
+            if (Arguments.Length >= 2 && Is(Arguments[1], DNSSEC))
+                return DNSSECExecuted(Arguments);
 
             if (Arguments.Length >= 2 && Is(Arguments[1], Transfers))
                 return TransferSet(Arguments);
@@ -195,7 +200,11 @@ namespace cloud.charging.open.DNSServer.CommandLine
                 }
                 else
                 {
-                    lines.Add($"    {zone.Name.FullName}  serial {zone.Serial}, hostmaster {zone.Hostmaster}");
+                    var dnssecState = records.DNSSECStateOf(zone);
+                    lines.Add($"    {zone.Name.FullName}  serial {zone.Serial}, hostmaster {zone.Hostmaster}" +
+                              (dnssecState.Signed
+                                   ? $"  [DNSSEC: {org.GraphDefined.Vanaheimr.Hermod.DNS.DNSSECSigning.AlgorithmName(zone.DNSSEC.Algorithm)}, {(zone.DNSSEC.Denial == DNSSECDenialMode.NSEC3 ? "NSEC3" : "NSEC")}, expires {dnssecState.SignaturesExpireAt:yyyy-MM-dd} UTC]"
+                                   : ""));
                 }
 
                 foreach (var record in records.MadeBy(zone))
@@ -491,6 +500,190 @@ namespace cloud.charging.open.DNSServer.CommandLine
         #endregion
 
 
+        #region (private) DNSSECExecuted(Arguments)
+
+        /// <summary>
+        /// zones dnssec &lt;zone&gt;
+        /// zones dnssec &lt;zone&gt; on [alg=13|15|8|10|14|16|ECDSAP256SHA256|ED25519|...] [denial=nsec|nsec3] [salt=&lt;hex|none&gt;] [iterations=&lt;n&gt;] [optout=on|off] [validity=&lt;d&gt;] [resign=&lt;d&gt;] [csk=on|off]
+        /// zones dnssec &lt;zone&gt; off
+        /// zones dnssec &lt;zone&gt; resign
+        /// zones dnssec &lt;zone&gt; rollover [zsk|ksk|all]
+        /// </summary>
+        private String[] DNSSECExecuted(String[] Arguments)
+        {
+
+            if (Arguments.Length < 3)
+                return [
+                    $"{CommandName} dnssec <zone> [on [alg=<alg>] [denial=nsec|nsec3] [salt=<hex|none>] [iterations=<n>] [optout=on|off] [validity=<d>] [resign=<d>] [csk=on|off] | off | resign | rollover [zsk|ksk|all]]"
+                ];
+
+            // Also accept action-first forms: 'zones dnssec resign <zone>' and 'zones dnssec rollover <zone> [role]'.
+            String zoneArg;
+            String? action;
+            String[] rest;
+
+            if (Arguments[2].Equals("resign", StringComparison.OrdinalIgnoreCase) ||
+                Arguments[2].Equals("rollover", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Arguments.Length < 4)
+                    return [ $"{CommandName} dnssec {Arguments[2].ToLowerInvariant()} <zone>{(Arguments[2].Equals("rollover", StringComparison.OrdinalIgnoreCase) ? " [zsk|ksk|all]" : "")}" ];
+                action  = Arguments[2];
+                zoneArg = Arguments[3];
+                rest    = Arguments.Length > 4 ? Arguments[4..] : [];
+            }
+            else
+            {
+                zoneArg = Arguments[2];
+                action  = Arguments.Length >= 4 ? Arguments[3] : null;
+                rest    = Arguments.Length > 4 ? Arguments[4..] : [];
+            }
+
+            if (action is null)
+            {
+
+                if (!cli.MayDo(Permission.Read(DNSServerAccess.NameServer), CommandName, out var readRefused))
+                    return [ readRefused ];
+
+                var zone = cli.DNSServer.Records.ExactZoneOf(zoneArg);
+                if (zone is null)
+                    return [ $"The name server is not authoritative for {zoneArg}." ];
+
+                if (zone.IsSecondary)
+                    return [ $"{zone.Name.FullName} is a secondary zone: any DNSSEC records transferred from its primary are served as received." ];
+
+                var state = cli.DNSServer.Records.DNSSECStateOf(zone);
+                var lines = new List<String> {
+                    $"zone              {zone.Name.FullName}",
+                    $"DNSSEC            {(state.Signed ? "signed" : zone.DNSSEC.Enabled ? "enabled (pending)" : "off")}",
+                    $"algorithm         {org.GraphDefined.Vanaheimr.Hermod.DNS.DNSSECSigning.AlgorithmName(zone.DNSSEC.Algorithm)} ({zone.DNSSEC.Algorithm})",
+                    $"denial            {(zone.DNSSEC.Denial == DNSSECDenialMode.NSEC3 ? $"NSEC3 (iterations {zone.DNSSEC.NSEC3Iterations}, salt {(String.IsNullOrEmpty(zone.DNSSEC.NSEC3Salt) ? "none" : zone.DNSSEC.NSEC3Salt)}, opt-out {(zone.DNSSEC.NSEC3OptOut ? "on" : "off")})" : "NSEC")}",
+                    $"key mode          {(zone.DNSSEC.SingleKey ? "CSK (single combined key)" : "KSK + ZSK")}",
+                    $"validity / resign {(Int64) zone.DNSSEC.SignatureValidity.TotalDays}d / {(Int64) zone.DNSSEC.ResignBefore.TotalDays}d before expiry"
+                };
+
+                if (state.SignedAt is DateTimeOffset signedAt)
+                    lines.Add($"signed at         {signedAt.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC (expires {state.SignaturesExpireAt!.Value.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC)");
+
+                if (state.Keys.Count > 0)
+                {
+                    lines.Add("active keys:");
+                    foreach (var key in state.Keys)
+                    {
+                        lines.Add($"    {key.Role}  tag {key.KeyTag}  {key.AlgorithmName} ({key.Algorithm})  flags {key.Flags}");
+                        if (key.Role is "KSK" or "CSK")
+                        {
+                            lines.Add($"        DS (SHA-256): {key.DSSha256}");
+                            lines.Add($"        DS (SHA-384): {key.DSSha384}");
+                        }
+                    }
+                }
+
+                return [ .. lines ];
+
+            }
+
+            if (!cli.MayDo(Permission.Edit(DNSServerAccess.NameServer), CommandName, out var editRefused))
+                return [ editRefused ];
+
+            var caller = cli.Caller.ToString();
+
+            switch (action.ToLowerInvariant())
+            {
+
+                case "resign":
+                {
+                    var change = cli.DNSServer.ResignZone(zoneArg, caller);
+                    return change.Note is not null ? [ change.Said, change.Note ] : [ change.Said ];
+                }
+
+                case "rollover":
+                {
+                    var role = DNSSECRolloverRole.ZSK;
+                    if (rest.Length > 0)
+                    {
+                        switch (rest[0].ToLowerInvariant())
+                        {
+                            case "zsk": role = DNSSECRolloverRole.ZSK; break;
+                            case "ksk": role = DNSSECRolloverRole.KSK; break;
+                            case "all": role = DNSSECRolloverRole.All; break;
+                            default:    return [ $"Unknown rollover role '{rest[0]}': expected zsk, ksk, or all." ];
+                        }
+                    }
+                    var change = cli.DNSServer.RolloverZoneDNSSEC(zoneArg, role, caller);
+                    return change.Note is not null ? [ change.Said, change.Note ] : [ change.Said ];
+                }
+
+                case "off":
+                {
+                    var existing = cli.DNSServer.Records.ExactZoneOf(zoneArg)?.DNSSEC ?? ZoneDNSSEC.Disabled;
+                    var change   = cli.DNSServer.SetZoneDNSSEC(zoneArg, existing with { Enabled = false }, caller);
+                    return change.Note is not null ? [ change.Said, change.Note ] : [ change.Said ];
+                }
+
+                case "on":
+                {
+                    var existing = cli.DNSServer.Records.ExactZoneOf(zoneArg)?.DNSSEC ?? ZoneDNSSEC.Disabled;
+                    var policyObj = new Newtonsoft.Json.Linq.JObject(new Newtonsoft.Json.Linq.JProperty("enabled", true));
+
+                    foreach (var token in rest)
+                    {
+                        var eq = token.IndexOf('=');
+                        if (eq <= 0 || eq == token.Length - 1)
+                            return [ $"Expected key=value parameter, got '{token}'." ];
+
+                        var key = token[..eq].Trim().ToLowerInvariant();
+                        var val = token[(eq + 1)..].Trim();
+
+                        switch (key)
+                        {
+                            case "alg" or "algorithm":
+                                policyObj["algorithm"] = val;
+                                break;
+                            case "denial":
+                                policyObj["denial"] = val;
+                                break;
+                            case "salt":
+                                policyObj["nsec3Salt"] = val;
+                                break;
+                            case "iterations":
+                                if (!Int32.TryParse(val, out var iters))
+                                    return [ $"Invalid NSEC3 iterations '{val}'." ];
+                                policyObj["nsec3Iterations"] = iters;
+                                break;
+                            case "optout":
+                                policyObj["nsec3OptOut"] = val.Equals("on", StringComparison.OrdinalIgnoreCase) || val.Equals("true", StringComparison.OrdinalIgnoreCase);
+                                break;
+                            case "validity":
+                                policyObj["signatureValidity"] = val;
+                                break;
+                            case "resign":
+                                policyObj["resignBefore"] = val;
+                                break;
+                            case "csk" or "singlekey":
+                                policyObj["singleKey"] = val.Equals("on", StringComparison.OrdinalIgnoreCase) || val.Equals("true", StringComparison.OrdinalIgnoreCase);
+                                break;
+                            default:
+                                return [ $"Unknown DNSSEC option '{key}': use alg, denial, salt, iterations, optout, validity, resign, or csk." ];
+                        }
+                    }
+
+                    if (!ZoneDNSSEC.TryParse(policyObj, $"zones dnssec {zoneArg}", out var parsed, out var parseError, existing))
+                        return [ parseError ];
+
+                    var change = cli.DNSServer.SetZoneDNSSEC(zoneArg, parsed, caller);
+                    return change.Note is not null ? [ change.Said, change.Note ] : [ change.Said ];
+                }
+
+                default:
+                    return [ $"Unknown action '{action}': expected on, off, resign, or rollover." ];
+
+            }
+
+        }
+
+        #endregion
+
+
         #region (private) TransferSet(Arguments)
 
         /// <summary>
@@ -544,8 +737,9 @@ namespace cloud.charging.open.DNSServer.CommandLine
 
             => $"{CommandName} [<zone> | add <zone> [<ns> ...] | addSecondary <zone> <primary[:port]> ... [key <key>] | remove <zone> | " +
                 "soa <zone> ... | nameServers <zone> <ns> ... | primaries <zone> <primary[:port]> ... | refresh <zone> [force] | " +
+                "dnssec <zone> [on ... | off | resign | rollover [zsk|ksk|all]] | " +
                 "transfer|transferKeys|notify <zone> <value> ... | none] - " +
-                "primary and secondary zones, SOA parameters, transfers and synchronization";
+                "primary and secondary zones, SOA parameters, DNSSEC signing, transfers and synchronization";
 
         #endregion
 

@@ -120,9 +120,12 @@ namespace cloud.charging.open.DNSServer
             AddHandler(root + "/zones",              RemoveZone,    REMOVE);
             AddHandler(root + "/zones/transfer",     PutTransfer,   HTTPMethod.PUT);
             AddHandler(root + "/zones/soa",          PutZoneSOA,    HTTPMethod.PUT);
-            AddHandler(root + "/zones/primaries",    PutPrimaries,  HTTPMethod.PUT);
-            AddHandler(root + "/zones/refresh",      PostRefresh,   HTTPMethod.POST);
-            AddHandler(root + "/ssh",                GetSSH,        HTTPMethod.GET);
+            AddHandler(root + "/zones/primaries",       PutPrimaries,         HTTPMethod.PUT);
+            AddHandler(root + "/zones/refresh",         PostRefresh,          HTTPMethod.POST);
+            AddHandler(root + "/zones/dnssec",          PutZoneDNSSEC,        HTTPMethod.PUT);
+            AddHandler(root + "/zones/dnssec/resign",   PostZoneDNSSECResign, HTTPMethod.POST);
+            AddHandler(root + "/zones/dnssec/rollover", PostZoneDNSSECRollover, HTTPMethod.POST);
+            AddHandler(root + "/ssh",                   GetSSH,               HTTPMethod.GET);
             AddHandler(root + "/ssh",                PutSSH,        HTTPMethod.PUT);
 
             // records/a, records/aaaa, records/txt, records/cname: ADD a
@@ -834,6 +837,103 @@ namespace cloud.charging.open.DNSServer
                                     new JProperty("said",   message),
                                     new JProperty("zones",  DNSServer.ZonesJSON())
                                 ));
+
+        }
+
+        /// <summary>
+        /// Enable, reconfigure, or disable online DNSSEC signing for a primary zone.
+        /// </summary>
+        private Task<HTTPResponse> PutZoneDNSSEC(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(DNSServerAccess.NameServer), true, out var user, out var refused))
+                return Task.FromResult(refused);
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return Task.FromResult(badRequest);
+
+            if (!TryText(json, "name", true, true, out var name, out var problem))
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, problem));
+
+            var currentZone = DNSServer.Records.ExactZoneOf(name!);
+            var defaults    = currentZone?.DNSSEC ?? ZoneDNSSEC.Disabled;
+
+            var policyObj   = (JObject) json.DeepClone();
+            policyObj.Remove("name");
+
+            if (!ZoneDNSSEC.TryParse(policyObj, $"PUT /v1/dnsServer/zones/dnssec ({name})", out var policy, out var parseError, defaults))
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, parseError));
+
+            return Task.FromResult(Answer(Request,
+                                          DNSServer.SetZoneDNSSEC(name!, policy, user.Id.ToString()),
+                                          Zones: true));
+
+        }
+
+        /// <summary>
+        /// Force an immediate re-sign of a DNSSEC-enabled primary zone.
+        /// </summary>
+        private Task<HTTPResponse> PostZoneDNSSECResign(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(DNSServerAccess.NameServer), true, out var user, out var refused))
+                return Task.FromResult(refused);
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return Task.FromResult(badRequest);
+
+            if (UnknownKeyOf(json, "name") is String unknownKey)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                                 $"\"{unknownKey}\" is no key of /v1/dnsServer/zones/dnssec/resign: \"name\"."));
+
+            if (!TryText(json, "name", true, true, out var name, out var problem))
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, problem));
+
+            return Task.FromResult(Answer(Request,
+                                          DNSServer.ResignZone(name!, user.Id.ToString()),
+                                          Zones: true));
+
+        }
+
+        /// <summary>
+        /// Rotate ZSK, KSK, or all active signing keys of a DNSSEC-enabled primary zone.
+        /// </summary>
+        private Task<HTTPResponse> PostZoneDNSSECRollover(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(DNSServerAccess.NameServer), true, out var user, out var refused))
+                return Task.FromResult(refused);
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return Task.FromResult(badRequest);
+
+            if (UnknownKeyOf(json, "name", "role") is String unknownKey)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                                 $"\"{unknownKey}\" is no key of /v1/dnsServer/zones/dnssec/rollover: \"name\", \"role\"."));
+
+            if (!TryText(json, "name", true, true, out var name, out var problem))
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, problem));
+
+            var role = DNSSECRolloverRole.ZSK;
+
+            if (json["role"] is JToken roleToken && roleToken.Type != JTokenType.Null)
+            {
+                if (roleToken.Type != JTokenType.String)
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"role\" must be \"zsk\", \"ksk\", or \"all\"."));
+
+                switch (roleToken.Value<String>()!.Trim().ToLowerInvariant())
+                {
+                    case "zsk": role = DNSSECRolloverRole.ZSK; break;
+                    case "ksk": role = DNSSECRolloverRole.KSK; break;
+                    case "all": role = DNSSECRolloverRole.All; break;
+                    default:
+                        return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, $"\"role\" must be \"zsk\", \"ksk\", or \"all\", not '{roleToken}'."));
+                }
+            }
+
+            return Task.FromResult(Answer(Request,
+                                          DNSServer.RolloverZoneDNSSEC(name!, role, user.Id.ToString()),
+                                          Zones: true));
 
         }
 
