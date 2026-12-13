@@ -18,7 +18,20 @@ const { zonesPage } = await import('./zones.ts');
 
 interface Kept {
     name:           string;
+    role?:          'primary' | 'secondary';
     nameServers:    string[];
+    hostmaster?:    string;
+    serial?:        number;
+    refresh?:       number;
+    retry?:         number;
+    expire?:        number;
+    minimum?:       number;
+    primaries?:     string[];
+    primaryKey?:    string | null;
+    syncedAt?:      string | null;
+    expired?:       boolean;
+    transferredRecordCount?: number;
+    syncStatus?:    unknown;
     transfer?:      string[];
     transferKeys?:  string[];
     notify?:        string[];
@@ -27,6 +40,7 @@ interface Kept {
 }
 
 let zones: Kept[] = [];
+let tsigKeys: { name: string; algorithm: string }[] = [];
 
 function full(Name: string): string {
     return Name.endsWith('.') ? Name : `${Name}.`;
@@ -34,20 +48,36 @@ function full(Name: string): string {
 
 function asZone(Zone: Kept): Record<string, unknown> {
 
-    const soa = `${Zone.nameServers[0]} hostmaster.${Zone.name} 2026112500 86400 7200 1209600 3600`;
+    const role       = Zone.role ?? (Zone.primaries && Zone.primaries.length > 0 ? 'secondary' : 'primary');
+    const hostmaster = Zone.hostmaster ?? `hostmaster@${Zone.name.slice(0, -1)}`;
+    const serial     = Zone.serial     ?? 2026112500;
+    const refresh    = Zone.refresh    ?? 86400;
+    const retry      = Zone.retry      ?? 7200;
+    const expire     = Zone.expire     ?? 1209600;
+    const minimum    = Zone.minimum    ?? 3600;
+    const soa        = `${Zone.nameServers[0]} ${hostmaster.replace('@', '.')}. ${serial} ${refresh} ${retry} ${expire} ${minimum}`;
 
     return {
         name:         Zone.name,
+        role,
         nameServers:  Zone.nameServers,
-        hostmaster:   `hostmaster@${Zone.name.slice(0, -1)}`,
-        serial:       2026112500,
-        refresh:      86400,
-        retry:        7200,
-        expire:       1209600,
-        minimum:      3600,
-        records:      [ { name: Zone.name, type: 'SOA', class: 'IN', ttl: 3600, data: soa, value: null, line: `${Zone.name} 3600 IN SOA ${soa}` },
-                        ...Zone.nameServers.map(nameServer => ({ name: Zone.name, type: 'NS', class: 'IN', ttl: 3600, data: nameServer, value: null, line: `${Zone.name} 3600 IN NS ${nameServer}` })) ],
-        note:         Zone.nameServers[0]!.endsWith(Zone.name) ? `${Zone.nameServers[0]} has no address yet.` : null,
+        hostmaster,
+        serial,
+        refresh,
+        retry,
+        expire,
+        minimum,
+        primaries:               Zone.primaries              ?? [],
+        primaryKey:              Zone.primaryKey             ?? null,
+        syncedAt:                Zone.syncedAt               ?? (role === 'secondary' ? null : undefined),
+        expired:                 Zone.expired                ?? (role === 'secondary' && !Zone.syncedAt),
+        transferredRecordCount:  Zone.transferredRecordCount ?? 0,
+        syncStatus:              Zone.syncStatus             ?? null,
+        records:      role === 'secondary' && !Zone.syncedAt
+                          ? []
+                          : [ { name: Zone.name, type: 'SOA', class: 'IN', ttl: 3600, data: soa, value: null, line: `${Zone.name} 3600 IN SOA ${soa}` },
+                              ...Zone.nameServers.map(nameServer => ({ name: Zone.name, type: 'NS', class: 'IN', ttl: 3600, data: nameServer, value: null, line: `${Zone.name} 3600 IN NS ${nameServer}` })) ],
+        note:         role === 'primary' && Zone.nameServers[0]!.endsWith(Zone.name) ? `${Zone.nameServers[0]} has no address yet.` : null,
         transfer:      Zone.transfer     ?? [],
         transferKeys:  Zone.transferKeys ?? [],
         notify:        Zone.notify       ?? [],
@@ -58,6 +88,9 @@ function asZone(Zone: Kept): Record<string, unknown> {
 }
 
 function dnsServer({ method, path, body }: Asked): unknown {
+
+    if (method === 'GET' && path === '/dnsServer/settings')
+        return { listen: 'any', port: 53, udp: true, tcp: true, defaultTTL: 3600, records: [], zones: [], ssh: { enabled: false, clients: [] }, tsigKeys };
 
     if (method === 'PUT' && path === '/dnsServer/zones/transfer') {
 
@@ -72,19 +105,69 @@ function dnsServer({ method, path, body }: Asked): unknown {
 
     }
 
+    if (method === 'PUT' && path === '/dnsServer/zones/soa') {
+
+        const sent = body as { name: string; nameServers?: string[]; hostmaster?: string; refresh?: number; retry?: number; expire?: number; minimum?: number };
+
+        zones = zones.map(zone => zone.name === sent.name
+                                      ? {
+                                            ...zone,
+                                            nameServers: (sent.nameServers ?? zone.nameServers).map(full),
+                                            hostmaster:  sent.hostmaster  ?? zone.hostmaster,
+                                            refresh:     sent.refresh     ?? zone.refresh,
+                                            retry:       sent.retry       ?? zone.retry,
+                                            expire:      sent.expire      ?? zone.expire,
+                                            minimum:     sent.minimum     ?? zone.minimum,
+                                            serial:      (zone.serial ?? 2026112500) + 1
+                                        }
+                                      : zone);
+
+        return { said: `Updated SOA parameters of ${sent.name}.`, note: null, zones: zones.map(asZone) };
+
+    }
+
+    if (method === 'PUT' && path === '/dnsServer/zones/primaries') {
+
+        const sent = body as { name: string; primaries: string[]; primaryKey?: string | null };
+
+        zones = zones.map(zone => zone.name === sent.name
+                                      ? { ...zone, primaries: sent.primaries, primaryKey: sent.primaryKey ?? null }
+                                      : zone);
+
+        return { said: `Updated primaries of ${sent.name}.`, note: null, zones: zones.map(asZone) };
+
+    }
+
+    if (method === 'POST' && path === '/dnsServer/zones/refresh') {
+
+        const sent = body as { name: string };
+
+        zones = zones.map(zone => zone.name === sent.name
+                                      ? { ...zone, syncedAt: '2026-11-26T10:00:00Z', expired: false, serial: 2026112605, transferredRecordCount: 4, syncStatus: { fromPrimary: zone.primaries?.[0] ?? '192.0.2.1:53', error: null } }
+                                      : zone);
+
+        return { said: `Transferred ${sent.name} (serial 2026112605).`, note: null, zones: zones.map(asZone) };
+
+    }
+
     if (path !== '/dnsServer/zones')
         return undefined;
 
     if (method === 'GET')
         return zones.map(asZone);
 
-    const sent = body as { name: string; nameServers?: string[] };
+    const sent = body as { name: string; nameServers?: string[]; primaries?: string[]; primaryKey?: string };
     const name = full(sent.name);
 
     if (method === 'ADD') {
 
         if (zones.some(zone => zone.name === name))
             return refused(400, `The name server is authoritative for ${name} already.`);
+
+        if (sent.primaries && sent.primaries.length > 0) {
+            zones = [ ...zones, { name, role: 'secondary', nameServers: [ `ns.${name}` ], primaries: sent.primaries, primaryKey: sent.primaryKey ?? null, syncedAt: null, expired: true } ];
+            return { said: `The name server is secondary for ${name} from now on.`, note: null, zones: zones.map(asZone) };
+        }
 
         zones = [ ...zones, { name, nameServers: (sent.nameServers ?? [ `ns.${name}` ]).map(full) } ];
 
@@ -245,7 +328,7 @@ describe('the zones', () => {
     it('shows the last transfer of a zone, and whether its secondaries answered its NOTIFY', async () => {
 
         zones = [ { name: 'example.org.', nameServers: [ 'ns.example.org.' ], transfer: [ '192.0.2.53' ], notify: [ '192.0.2.53', '192.0.2.54' ],
-                    lastTransfer: { at: '2026-11-26T09:00:00Z', to: '192.0.2.53', kind: 'AXFR', serial: 2026112601, records: 8, refused: null },
+                    lastTransfer: { at: '2026-11-26T09:00:00Z', to: '192.0.2.53', kind: 'AXFR', serial: 2026112601, records: 8, messages: 3, refused: null },
                     notified: [ { at: '2026-11-26T08:59:00Z', to: '192.0.2.53', serial: 2026112601, answered: true,  tries: 1 },
                                 { at: '2026-11-26T08:59:00Z', to: '192.0.2.54', serial: 2026112601, answered: false, tries: 4 } ] },
                   { name: 'example.net.', nameServers: [ 'ns.example.net.' ],
@@ -257,11 +340,106 @@ describe('the zones', () => {
         const org = root.querySelector('[data-zone="example.org."]')!;
         const net = root.querySelector('[data-zone="example.net."]')!;
 
-        assert.match(org.querySelector('.zone-last-transfer')!.textContent!.replace(/\s+/g, ' '), /Last AXFR .* to 192\.0\.2\.53: serial 2026112601, 8 records\./);
+        assert.match(org.querySelector('.zone-last-transfer')!.textContent!.replace(/\s+/g, ' '), /Last AXFR .* to 192\.0\.2\.53: serial 2026112601, 8 records in 3 messages\./);
         assert.match(org.querySelector('[data-notified="192.0.2.53"]')!.textContent!.replace(/\s+/g, ' '), /: answered\./);
         assert.match(org.querySelector('[data-notified="192.0.2.54"]')!.textContent!.replace(/\s+/g, ' '), /not answered after 4 tries/);
         assert.match(net.querySelector('.zone-last-transfer')!.textContent!.replace(/\s+/g, ' '), /Last AXFR refused .* to 203\.0\.113\.9: the zone is transferred to nobody\./);
         assert.equal(net.querySelector('.zone-transfer')!.textContent, 'nobody');
+
+    });
+
+    it('lists configured TSIG keys from settings beside the secondaries form', async () => {
+
+        zones    = [ { name: 'example.org.', nameServers: [ 'ns.example.org.' ] } ];
+        tsigKeys = [ { name: 'ns2-transfer.', algorithm: 'hmac-sha256' } ];
+
+        const root = await open(zonesPage, '/dnsServer/zones', mayEdit,
+                                dnsServer, root => root.querySelector('#zone-transfer') !== null);
+
+        assert.equal(root.querySelector('#configured-tsig-keys')!.textContent, 'ns2-transfer. (hmac-sha256)');
+
+        tsigKeys = [];
+
+    });
+
+    it('edits primary SOA parameters and NS records at runtime and bumps serial', async () => {
+
+        zones = [ { name: 'example.org.', nameServers: [ 'ns1.example.org.' ] } ];
+
+        const root = await open(zonesPage, '/dnsServer/zones', mayEdit,
+                                dnsServer, root => root.querySelector('#zone-soa') !== null);
+
+        type(field(root, '#zone-soa', 'nameServers'), 'ns1.example.net ns2.example.net');
+        type(field(root, '#zone-soa', 'hostmaster'),  'dnsadmin@example.org');
+        type(field(root, '#zone-soa', 'refresh'),     '3600');
+        type(field(root, '#zone-soa', 'retry'),       '900');
+        type(field(root, '#zone-soa', 'expire'),      '604800');
+        type(field(root, '#zone-soa', 'minimum'),     '300');
+        submit(root, '#zone-soa');
+
+        await until(() => /Saved, and in effect/.test(root.querySelector('#zone-soa-note')!.textContent!), 'SOA not saved');
+
+        assert.deepEqual(sent(), [ {
+            method: 'PUT',
+            path:   '/dnsServer/zones/soa',
+            body:   {
+                name:        'example.org.',
+                nameServers: [ 'ns1.example.net', 'ns2.example.net' ],
+                hostmaster:  'dnsadmin@example.org',
+                refresh:     3600,
+                retry:       900,
+                expire:      604800,
+                minimum:     300
+            }
+        } ]);
+
+        const zone = root.querySelector('[data-zone="example.org."]')!;
+        assert.equal(zone.querySelector('.zone-serial')!.textContent,       '2026112501');
+        assert.equal(zone.querySelector('.zone-hostmaster')!.textContent,   'dnsadmin@example.org');
+        assert.equal(zone.querySelector('.zone-name-servers')!.textContent, 'ns1.example.net., ns2.example.net.');
+        assert.match(zone.querySelector('.zone-timers')!.textContent!,      /refresh 3600 s, retry 900 s, expire 604800 s, negative TTL 300 s/);
+
+    });
+
+    it('adds a secondary zone, updates its primary servers and triggers an on-demand refresh', async () => {
+
+        zones = [];
+
+        const root = await open(zonesPage, '/dnsServer/zones', mayEdit,
+                                dnsServer, root => root.querySelector('#add-zone') !== null);
+
+        change(field<HTMLSelectElement>(root, '#add-zone', 'role'), 'secondary');
+
+        await until(() => root.querySelector('#add-zone input[name="primaries"]') !== null, 'secondary fields not drawn');
+
+        type(field(root, '#add-zone', 'name'),       'sec.example.org');
+        type(field(root, '#add-zone', 'primaries'),  '192.0.2.1:5353, 192.0.2.2:5353');
+        type(field(root, '#add-zone', 'primaryKey'), 'ns2-transfer');
+        submit(root, '#add-zone');
+
+        await until(() => root.querySelector('[data-zone="sec.example.org."]') !== null, 'secondary zone not drawn');
+
+        const secBefore = root.querySelector('[data-zone="sec.example.org."]')!;
+        assert.equal(secBefore.querySelector('.zone-role')!.textContent,   'secondary');
+        assert.equal(secBefore.querySelector('.zone-serial')!.textContent, 'not transferred yet');
+        assert.match(secBefore.querySelector('.zone-primaries')!.textContent!, /192\.0\.2\.1:5353, 192\.0\.2\.2:5353 \(TSIG key ns2-transfer\)/);
+
+        type(field(root, '#zone-primaries', 'primaries'),  '198.51.100.10:5353');
+        type(field(root, '#zone-primaries', 'primaryKey'), '');
+        submit(root, '#zone-primaries');
+
+        await until(() => /Saved, and in effect/.test(root.querySelector('#zone-primaries-note')!.textContent!), 'primaries not updated');
+
+        root.querySelector<HTMLButtonElement>('button[data-refresh-zone="sec.example.org."]')!.click();
+
+        await until(() => root.querySelector('[data-zone="sec.example.org."] .zone-serial')!.textContent === '2026112605', 'secondary not refreshed');
+
+        assert.match(root.querySelector('[data-zone="sec.example.org."] .zone-synced-count')!.textContent!, /4 records from 198\.51\.100\.10:5353/);
+        assert.deepEqual(sent().map(s => `${s.method} ${s.path}`), [
+            'ADD /dnsServer/zones',
+            'PUT /dnsServer/zones/primaries',
+            'POST /dnsServer/zones/refresh'
+        ]);
 
     });
 

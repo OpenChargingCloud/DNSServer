@@ -41,23 +41,26 @@ namespace cloud.charging.open.DNSServer
     /// <param name="Serial">The serial it was transferred with.</param>
     /// <param name="Records">How many records it carried, both SOA records included; 1 where the secondary was up to date.</param>
     /// <param name="Refused">Why it was not transferred, or null where it was.</param>
+    /// <param name="Messages">How many DNS messages carried the transfer (1 for small zones; 2 or more for multi-message AXFR, RFC 5936 §2.2).</param>
     public sealed record ZoneTransfer(DateTimeOffset  At,
                                       String          To,
                                       String          Kind,
                                       UInt32          Serial,
                                       Int32           Records,
-                                      String?         Refused)
+                                      String?         Refused,
+                                      Int32           Messages = 1)
     {
 
         public JObject ToJSON()
 
             => new (
-                   new JProperty("at",       At.ToString("o")),
-                   new JProperty("to",       To),
-                   new JProperty("kind",     Kind),
-                   new JProperty("serial",   Serial),
-                   new JProperty("records",  Records),
-                   new JProperty("refused",  Refused)
+                   new JProperty("at",        At.ToString("o")),
+                   new JProperty("to",        To),
+                   new JProperty("kind",      Kind),
+                   new JProperty("serial",    Serial),
+                   new JProperty("records",   Records),
+                   new JProperty("messages",  Messages),
+                   new JProperty("refused",   Refused)
                );
 
     }
@@ -126,6 +129,23 @@ namespace cloud.charging.open.DNSServer
         /// </summary>
         public event Action<LogLevel, String>? OnNotice;
 
+        /// <summary>
+        /// Fired when an authorized incoming NOTIFY (RFC 1996, opcode 4) arrives
+        /// for a secondary zone: the zone, the sender's IP address, and any SOA
+        /// serial hinted in the NOTIFY answer section.
+        /// </summary>
+        public event Action<Zone, System.Net.IPAddress, UInt32?>? OnSecondaryNotified;
+
+        /// <summary>
+        /// Fired when an AXFR or IXFR response was served without error.
+        /// </summary>
+        public event Action? OnTransferServed;
+
+        /// <summary>
+        /// Fired when a valid incoming NOTIFY (opcode 4) was processed.
+        /// </summary>
+        public event Action? OnNotifyReceived;
+
         #endregion
 
 
@@ -135,6 +155,12 @@ namespace cloud.charging.open.DNSServer
                                                     CancellationToken  CancellationToken = default)
         {
 
+            if (Request.QueryOrResponse == DNSQueryResponse.Query &&
+                Request.Opcode          == 4)
+            {
+                return Task.FromResult<DNSResponse?>(HandleNotify(Request));
+            }
+
             if (Request.QueryOrResponse   != DNSQueryResponse.Query ||
                 Request.Opcode            != 0                      ||
                 Request.Questions.Count() != 1                      ||
@@ -142,6 +168,81 @@ namespace cloud.charging.open.DNSServer
                 return Inner.ProcessDNSRequest(Request, CancellationToken);
 
             return Task.FromResult<DNSResponse?>(Transfer(Request, Request.Questions.First()));
+
+        }
+
+        #endregion
+
+        #region (private) HandleNotify(Request)
+
+        /// <summary>
+        /// Incoming NOTIFY (RFC 1996, opcode 4) for a secondary zone: validates
+        /// the question and that the sender is one of the zone's configured
+        /// primaries (or signed with its primary TSIG key), wakes the secondary
+        /// synchronizer, and acknowledges with NOERROR.
+        /// </summary>
+        private DNSResponse HandleNotify(DNSPacket Request)
+        {
+
+            DNSResponse NotifyReply(DNSResponseCodes ResponseCode)
+
+                => Request.CreateResponse(
+                       Opcode:               4,
+                       AuthoritativeAnswer:  ResponseCode == DNSResponseCodes.NoError,
+                       Truncation:           false,
+                       RecursionDesired:     false,
+                       RecursionAvailable:   false,
+                       ResponseCode:         ResponseCode,
+                       AnswerRRs:            [],
+                       AuthorityRRs:         [],
+                       AdditionalRRs:        []
+                   );
+
+            if (Request.Questions.Count() != 1)
+                return NotifyReply(DNSResponseCodes.FormatError);
+
+            var question = Request.Questions.First();
+
+            if (question.QueryType != DNSResourceRecordTypes.SOA ||
+                question.QueryClass != DNSQueryClasses.IN)
+                return NotifyReply(DNSResponseCodes.FormatError);
+
+            var rawAddress = Request.RemoteSocket.IPAddress.ToDotNet();
+            var address    = rawAddress.IsIPv4MappedToIPv6 ? rawAddress.MapToIPv4() : rawAddress;
+            var who        = address.ToString() +
+                             (Request.TSIGKeyName is DomainName key ? $" (TSIG key {key.FullName})" : "");
+
+            if (Records.ExactZoneOf(question.DomainName.FullName) is not Zone zone || !zone.IsSecondary)
+            {
+                Say(LogLevel.Info, $"NOTIFY for {question.DomainName.FullName} from {who} answered NOTAUTH: no secondary zone of that name.");
+                return NotifyReply(DNSResponseCodes.NotAuthorized);
+            }
+
+            var fromKnownPrimary = zone.Primaries.Any(primary => {
+                                       var pAddr = primary.Address.IsIPv4MappedToIPv6 ? primary.Address.MapToIPv4() : primary.Address;
+                                       return pAddr.Equals(address);
+                                   });
+
+            var signedByPrimaryKey = zone.PrimaryKey is not null &&
+                                     Request.TSIGKeyName is not null &&
+                                     ResourceRecords.Normalized(zone.PrimaryKey.FullName) == ResourceRecords.Normalized(Request.TSIGKeyName.FullName);
+
+            if (!fromKnownPrimary && !signedByPrimaryKey)
+            {
+                Say(LogLevel.Warning, $"NOTIFY for secondary zone {zone.Name.FullName} refused from {who}: not one of its configured primaries.");
+                return NotifyReply(DNSResponseCodes.Refused);
+            }
+
+            var hintedSerial = SerialOf(Request.AnswerRRs.FirstOrDefault(rr => rr.Type == DNSResourceRecordTypes.SOA));
+
+            OnNotifyReceived?.Invoke();
+
+            Say(LogLevel.Info, $"NOTIFY for secondary zone {zone.Name.FullName} received from {who}" +
+                               (hintedSerial is UInt32 s ? $" (serial {s})." : "."));
+
+            OnSecondaryNotified?.Invoke(zone, address, hintedSerial);
+
+            return NotifyReply(DNSResponseCodes.NoError);
 
         }
 
@@ -176,6 +277,13 @@ namespace cloud.charging.open.DNSServer
                        AdditionalRRs:        []
                    );
 
+            if (Question.QueryClass == DNSQueryClasses.IN &&
+                Records.IsUnavailableSecondary(name))
+            {
+                Say(LogLevel.Warning, $"{kind} of {name} for {who} answered SERVFAIL: secondary zone is not synchronized or has expired.");
+                return Answer(DNSResponseCodes.ServerFailure, []);
+            }
+
             if (Question.QueryClass != DNSQueryClasses.IN ||
                 Records.TransferOf(name) is not var (zone, records))
             {
@@ -192,11 +300,11 @@ namespace cloud.charging.open.DNSServer
                               ? "the zone is transferred to nobody"
                               : "neither its address nor a key it signed with is one the zone is transferred to";
 
-                lastTransfers[apex] = new ZoneTransfer(DateTimeOffset.UtcNow, who, kind, zone.Serial, 0, why);
+                    lastTransfers[apex] = new ZoneTransfer(DateTimeOffset.UtcNow, who, kind, zone.Serial, 0, why, 0);
 
-                Say(LogLevel.Warning, $"{kind} of {zone.Name.FullName} refused to {who}: {why}.");
+                    Say(LogLevel.Warning, $"{kind} of {zone.Name.FullName} refused to {who}: {why}.");
 
-                return Answer(DNSResponseCodes.Refused, []);
+                    return Answer(DNSResponseCodes.Refused, []);
 
             }
 
@@ -212,7 +320,8 @@ namespace cloud.charging.open.DNSServer
                 if (!Request.OverStream || (theirs is UInt32 serial && !IsBefore(serial, zone.Serial)))
                 {
 
-                    lastTransfers[apex] = new ZoneTransfer(DateTimeOffset.UtcNow, who, kind, zone.Serial, 1, null);
+                    lastTransfers[apex] = new ZoneTransfer(DateTimeOffset.UtcNow, who, kind, zone.Serial, 1, null, 1);
+                    OnTransferServed?.Invoke();
 
                     Say(LogLevel.Info, Request.OverStream
                                            ? $"IXFR of {zone.Name.FullName} to {who}: up to date with serial {zone.Serial}."
@@ -236,33 +345,134 @@ namespace cloud.charging.open.DNSServer
 
             #endregion
 
-            var response = Answer(DNSResponseCodes.NoError, records);
+            var singleResponse = Answer(DNSResponseCodes.NoError, records);
 
             using (var size = new MemoryStream())
             {
 
-                response.Serialize(size);
+                singleResponse.Serialize(size);
 
-                if (size.Length > MaxMessage)
+                if (size.Length <= MaxMessage)
                 {
 
-                    var why = $"its {records.Count} records take {size.Length} octets, and this server sends a transfer in one message of at most {MaxMessage}";
+                    lastTransfers[apex] = new ZoneTransfer(DateTimeOffset.UtcNow, who, kind, zone.Serial, records.Count, null, 1);
+                    OnTransferServed?.Invoke();
 
-                    lastTransfers[apex] = new ZoneTransfer(DateTimeOffset.UtcNow, who, kind, zone.Serial, 0, why);
+                    Say(LogLevel.Notice, $"{kind} of {zone.Name.FullName} to {who}: serial {zone.Serial}, {records.Count} records.");
 
-                    Say(LogLevel.Error, $"{kind} of {zone.Name.FullName} to {who} failed: {why}.");
-
-                    return Answer(DNSResponseCodes.ServerFailure, []);
+                    return singleResponse;
 
                 }
 
             }
 
-            lastTransfers[apex] = new ZoneTransfer(DateTimeOffset.UtcNow, who, kind, zone.Serial, records.Count, null);
+            // Multi-message transfer (RFC 5936 §2.2): split the zone's records across
+            // two or more DNS messages of at most MaxMessage octets each, keeping the
+            // opening SOA first in the first message and the closing SOA last in the
+            // final message.
+            if (!TrySplitIntoMessages(Request, records, out var messages, out var splitFailure))
+            {
 
-            Say(LogLevel.Notice, $"{kind} of {zone.Name.FullName} to {who}: serial {zone.Serial}, {records.Count} records.");
+                lastTransfers[apex] = new ZoneTransfer(DateTimeOffset.UtcNow, who, kind, zone.Serial, 0, splitFailure, 0);
 
-            return response;
+                Say(LogLevel.Error, $"{kind} of {zone.Name.FullName} to {who} failed: {splitFailure}.");
+
+                return Answer(DNSResponseCodes.ServerFailure, []);
+
+            }
+
+            lastTransfers[apex] = new ZoneTransfer(DateTimeOffset.UtcNow, who, kind, zone.Serial, records.Count, null, messages.Count);
+            OnTransferServed?.Invoke();
+
+            Say(LogLevel.Notice, $"{kind} of {zone.Name.FullName} to {who}: serial {zone.Serial}, {records.Count} records in {messages.Count} messages.");
+
+            var first = messages[0];
+
+            return new DNSResponse(
+                       Request:               Request,
+                       TransactionId:         first.TransactionId,
+                       QueryOrResponse:       first.QueryOrResponse,
+                       Opcode:                first.Opcode,
+                       AuthoritativeAnswer:   first.AuthoritativeAnswer,
+                       Truncation:            first.Truncation,
+                       RecursionDesired:      first.RecursionDesired,
+                       RecursionAvailable:    first.RecursionAvailable,
+                       ResponseCode:          first.ResponseCode,
+                       Questions:             first.Questions,
+                       AnswerRRs:             first.AnswerRRs,
+                       AuthorityRRs:          first.AuthorityRRs,
+                       AdditionalRRs:         first.AdditionalRRs
+                   ) {
+                       ContinuationResponses = [ .. messages.Skip(1) ]
+                   };
+
+        }
+
+        private static Boolean TrySplitIntoMessages(DNSPacket                          Request,
+                                                    IReadOnlyList<IDNSResourceRecord>  Records,
+                                                    out List<DNSResponse>              Messages,
+                                                    out String                         Failure)
+        {
+
+            Messages = [];
+            Failure  = "";
+
+            DNSResponse MakeEnvelope(IEnumerable<IDNSResourceRecord> Chunk)
+
+                => Request.CreateResponse(
+                       Opcode:               0,
+                       AuthoritativeAnswer:  true,
+                       Truncation:           false,
+                       RecursionDesired:     Request.RecursionDesired,
+                       RecursionAvailable:   false,
+                       ResponseCode:         DNSResponseCodes.NoError,
+                       AnswerRRs:            Chunk,
+                       AuthorityRRs:         [],
+                       AdditionalRRs:        []
+                   );
+
+            Int32 baseLength;
+            using (var headerStream = new MemoryStream())
+            {
+                MakeEnvelope([]).Serialize(headerStream);
+                baseLength = (Int32) headerStream.Length;
+            }
+
+            var currentChunk  = new List<IDNSResourceRecord>();
+            var currentLength = baseLength;
+
+            using var recordBuffer = new MemoryStream();
+
+            foreach (var record in Records)
+            {
+
+                recordBuffer.SetLength(0);
+                record.Serialize(recordBuffer, UseCompression: false, CompressionOffsets: []);
+                var recordLength = (Int32) recordBuffer.Length;
+
+                if (baseLength + recordLength > MaxMessage)
+                {
+                    Messages.Clear();
+                    Failure = $"a single {ADNSResourceRecord.TypeName(record.Type)} record at {record.DomainName.FullName} takes {recordLength} octets and exceeds the {MaxMessage}-octet DNS message limit";
+                    return false;
+                }
+
+                if (currentChunk.Count > 0 && currentLength + recordLength > MaxMessage)
+                {
+                    Messages.Add(MakeEnvelope(currentChunk.ToArray()));
+                    currentChunk.Clear();
+                    currentLength = baseLength;
+                }
+
+                currentChunk.Add(record);
+                currentLength += recordLength;
+
+            }
+
+            if (currentChunk.Count > 0)
+                Messages.Add(MakeEnvelope(currentChunk.ToArray()));
+
+            return Messages.Count > 0;
 
         }
 

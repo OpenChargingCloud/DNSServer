@@ -1,8 +1,8 @@
-import { api, changeableTypes, isChangeable, keyOf, numbersOf, type ChangeableType, type NewRecord, type RecordNumber, type RecordsChanged, type ResourceRecord } from '../api/client';
+import { api, changeableTypes, isChangeable, keyOf, numbersOf, type ChangeableType, type NewRecord, type RecordNumber, type RecordsChanged, type RemovedRecord, type ResourceRecord } from '../api/client';
 import { auth } from '../auth';
 import type { Page } from '@node/router';
 import { mayButNot, reloadButton, shell } from '@node/shell';
-import { errorMessage, field, whileSaving } from '@node/ui';
+import { errorMessage, field, numberField, whileSaving } from '@node/ui';
 import { anyFormTypedSinceDrawn, unsaved } from '@node/unsaved';
 import { html, nothing, render, repeat, type TemplateResult } from '@node/view';
 
@@ -121,13 +121,22 @@ export const recordsPage: Page = {
         }
 
 
-        /** What each number of an MX or SRV record is called, an example, and what to know. */
-        const numbers: Record<RecordNumber, { label: string; placeholder: string; hint: string }> = {
-            preference:  { label: 'Preference', placeholder: '10',  hint: 'The lowest is tried first.' },
-            priority:    { label: 'Priority',   placeholder: '0',   hint: 'The lowest is tried first.' },
-            weight:      { label: 'Weight',     placeholder: '5',   hint: 'Among those of one priority, how often each is chosen.' },
-            port:        { label: 'Port',       placeholder: '443', hint: 'Where the service listens on the target.' }
+        /** What each numeric field of a record is called, its bounds, an example, and what to know. */
+        const numbers: Record<RecordNumber, { label: string; placeholder: string; min: number; max: number; hint: string }> = {
+            preference:       { label: 'Preference',       placeholder: '10',  min: 0, max: 65535, hint: 'The lowest is tried first.' },
+            priority:         { label: 'Priority',         placeholder: '0',   min: 0, max: 65535, hint: 'The lowest is tried first (0 is AliasMode for SVCB/HTTPS).' },
+            weight:           { label: 'Weight',           placeholder: '5',   min: 0, max: 65535, hint: 'Among those of one priority, how often each is chosen.' },
+            port:             { label: 'Port',             placeholder: '443', min: 1, max: 65535, hint: 'Where the service listens on the target.' },
+            flags:            { label: 'Flags',            placeholder: '0',   min: 0, max: 255,   hint: '0, or 128 for issuer-critical (RFC 8659).' },
+            usage:            { label: 'Usage',            placeholder: '3',   min: 0, max: 255,   hint: '0 (PKIX-TA), 1 (PKIX-EE), 2 (DANE-TA) or 3 (DANE-EE) (RFC 6698).' },
+            selector:         { label: 'Selector',         placeholder: '1',   min: 0, max: 1,     hint: '0 (full certificate) or 1 (SubjectPublicKeyInfo).' },
+            matchingType:     { label: 'Matching type',    placeholder: '1',   min: 0, max: 2,     hint: '0 (exact), 1 (SHA-256, 64 hex digits) or 2 (SHA-512, 128 hex digits).' },
+            algorithm:        { label: 'Algorithm',        placeholder: '4',   min: 1, max: 6,     hint: '1 (RSA), 2 (DSA), 3 (ECDSA), 4 (Ed25519) or 6 (Ed448) (RFC 4255).' },
+            fingerprintType:  { label: 'Fingerprint type', placeholder: '2',   min: 1, max: 2,     hint: '1 (SHA-1, 40 hex digits) or 2 (SHA-256, 64 hex digits).' }
         };
+
+        /** Types removed by their full presentation RDATA so sibling records at the same name and target stay untouched. */
+        const multiFieldTypes: ReadonlySet<ChangeableType> = new Set<ChangeableType>([ 'MX', 'SRV', 'CAA', 'TLSA', 'SSHFP', 'SVCB', 'HTTPS' ]);
 
         /** What the form asks for, for each type: what the data is called, an example, and what to know. */
         const asked: Record<ChangeableType, { label: string; placeholder: string; inputmode: string; hint: string; name?: string }> = {
@@ -163,7 +172,32 @@ export const recordsPage: Page = {
                       placeholder:  'www.example.org',
                       inputmode:    'text',
                       hint:         'The name the address - or the name - points to, complete.',
-                      name:         '192.0.2.10' }
+                      name:         '192.0.2.10' },
+            CAA:    { label:        'Value',
+                      placeholder:  'letsencrypt.org',
+                      inputmode:    'text',
+                      hint:         'The CA domain (for issue / issuewild), ";" to forbid issuance, or reporting URL (for iodef), without surrounding quotes.',
+                      name:         'example.org' },
+            TLSA:   { label:        'Certificate data (hex)',
+                      placeholder:  '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+                      inputmode:    'text',
+                      hint:         'Hexadecimal digest or DER bytes matching the selector and matching type (RFC 6698).',
+                      name:         '_443._tcp.example.org' },
+            SSHFP:  { label:        'Fingerprint (hex)',
+                      placeholder:  '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+                      inputmode:    'text',
+                      hint:         'Hexadecimal SHA-1 (40 digits) or SHA-256 (64 digits) SSH host key fingerprint (RFC 4255).',
+                      name:         'host.example.org' },
+            SVCB:   { label:        'Target',
+                      placeholder:  'dns.example.org',
+                      inputmode:    'text',
+                      hint:         '"." for the owner name itself (ServiceMode), or the target host name (RFC 9460).',
+                      name:         '_dns.resolver.arpa' },
+            HTTPS:  { label:        'Target',
+                      placeholder:  '.',
+                      inputmode:    'text',
+                      hint:         '"." for the owner name itself in ServiceMode, or another host name in AliasMode / ServiceMode (RFC 9460).',
+                      name:         'example.org' }
         };
 
 
@@ -191,24 +225,44 @@ export const recordsPage: Page = {
                                    placeholder="${ask.name ?? 'www.example.org'}" ?disabled=${!mayChange} />
                             <span class="hint" id="add-record-name-hint">${picked === 'PTR'
                                 ? 'Complete, with or without its trailing dot - or an IPv4 or IPv6 address, for the name it is looked up by: 192.0.2.10 is 10.2.0.192.in-addr.arpa.'
-                                : picked === 'SRV'
-                                      ? 'The name of the service, complete: _service._protocol and the domain.'
+                                : picked === 'SRV' || picked === 'TLSA'
+                                      ? 'The name of the service or port, complete: _service._protocol (or _443._tcp) and the domain.'
                                       : 'Complete, with or without its trailing dot.'}</span>
                         </label>
 
-                        ${numbersOf(picked).map(number => html`
+                        ${repeat(numbersOf(picked), number => number, number => html`
                             <label>${numbers[number].label}
-                                <input type="number" name="${number}" required min="${number === 'port' ? 1 : 0}" max="65535" step="1"
+                                <input type="number" name="${number}" required min="${numbers[number].min}" max="${numbers[number].max}" step="1"
                                        placeholder="${numbers[number].placeholder}" ?disabled=${!mayChange} />
                                 <span class="hint">${numbers[number].hint}</span>
                             </label>
                         `)}
+
+                        ${picked === 'CAA' ? html`
+                            <label>Tag
+                                <input type="text" name="tag" required autocomplete="off" spellcheck="false"
+                                       placeholder="issue" ?disabled=${!mayChange} />
+                                <span class="hint">ASCII property tag: issue, issuewild or iodef (RFC 8659 §4.1.1).</span>
+                            </label>
+                        ` : nothing}
 
                         <label><span id="add-record-data-label">${ask.label}</span>
                             <input type="text" name="data" required autocomplete="off" spellcheck="false"
                                    inputmode="${ask.inputmode}" placeholder="${ask.placeholder}" ?disabled=${!mayChange} />
                             <span class="hint" id="add-record-data-hint">${ask.hint}</span>
                         </label>
+
+                        ${picked === 'SVCB' || picked === 'HTTPS' ? html`
+                            <label>Service parameters (SvcParams)
+                                <input type="text" name="params" autocomplete="off" spellcheck="false"
+                                       placeholder='alpn="h2,h3" port=8443' ?disabled=${!mayChange} />
+                                <span class="hint">
+                                    Optional RFC 9460 SvcParams for ServiceMode (priority &gt; 0), e.g.
+                                    <code>alpn="h2,h3"</code>, <code>no-default-alpn</code>, <code>port=8443</code>,
+                                    <code>ipv4hint=192.0.2.10</code>, <code>ipv6hint=2001:db8::10</code>.
+                                </span>
+                            </label>
+                        ` : nothing}
 
                         <label>TTL
                             <input type="text" name="ttl" autocomplete="off" spellcheck="false"
@@ -260,7 +314,16 @@ export const recordsPage: Page = {
             const record: NewRecord = { name, [keyOf(type)]: data };
 
             for (const number of numbersOf(type))
-                record[number] = Number(field(form, number));
+                record[number] = numberField(form, number);
+
+            if (type === 'CAA')
+                record.tag = field(form, 'tag');
+
+            if (type === 'SVCB' || type === 'HTTPS') {
+                const params = field(form, 'params');
+                if (params.length > 0)
+                    record.params = params;
+            }
 
             if (ttl.length > 0)
                 record.ttl = ttl;
@@ -275,7 +338,15 @@ export const recordsPage: Page = {
             if (!confirm(`Remove ${Record.name} ${Type} ${Record.data ?? ''}? It is no longer answered with from then on.`))
                 return Promise.resolve();
 
-            return change(() => api.dnsServer.remove(Type, { name: Record.name, [keyOf(Type)]: Record.value ?? '' }), '#records');
+            const body: RemovedRecord = {
+                name:          Record.name,
+                [keyOf(Type)]: Record.value ?? ''
+            };
+
+            if (multiFieldTypes.has(Type) && Record.data !== null)
+                body.data = Record.data;
+
+            return change(() => api.dnsServer.remove(Type, body), '#records');
 
         }
 

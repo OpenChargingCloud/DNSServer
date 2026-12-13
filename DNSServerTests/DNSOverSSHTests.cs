@@ -585,6 +585,62 @@ namespace cloud.charging.open.DNSServer.Tests
 
         #endregion
 
+        #region AClientWithAnSSHCACertificate_SignsIn_AndWrongPrincipalsAreRefused()
+
+        [Test]
+        public async Task AClientWithAnSSHCACertificate_SignsIn_AndWrongPrincipalsAreRefused()
+        {
+
+            var caKey      = SshHostKey.GenerateEd25519();
+            var caPubLine  = $"cert-authority {SshPublicKey.FromHostKey(caKey, "fleet-ca").ToAuthorizedKeyLine()}";
+
+            var node       = await Started(new JObject(
+                                 new JProperty("ssh", new JObject(
+                                     new JProperty("enabled", true),
+                                     new JProperty("clients", new JArray(
+                                         new JObject(
+                                             new JProperty("name",    "cs001"),
+                                             new JProperty("keys",    new JArray(caPubLine)),
+                                             new JProperty("enabled", true)
+                                         )
+                                     ))
+                                 ))
+                             ));
+
+            var clientKey  = SshHostKey.GenerateEd25519();
+            var validCert  = new OpenSshCertificateBuilder {
+                                 Serial      = 42,
+                                 Type        = SshCertType.User,
+                                 KeyId       = "cs001-cert",
+                                 Principals  = [ "cs001" ],
+                                 ValidAfter  = DateTimeOffset.UtcNow.AddMinutes(-5),
+                                 ValidBefore = DateTimeOffset.UtcNow.AddHours(1)
+                             }.Sign(clientKey.PublicKeyBlob, caKey);
+
+            await using (var ssh = await SignIn(node, "cs001", new CertifiedKey(clientKey, validCert)))
+            {
+                var answer = await Ask(ssh, "www.example.org");
+                Assert.That(answer.Addresses, Is.EqualTo(new[] { "192.0.2.10" }));
+            }
+
+            // A certificate signed by the same CA for another principal is refused.
+            var otherKey   = SshHostKey.GenerateEd25519();
+            var wrongCert  = new OpenSshCertificateBuilder {
+                                 Serial      = 43,
+                                 Type        = SshCertType.User,
+                                 KeyId       = "cs002-cert",
+                                 Principals  = [ "cs002" ],
+                                 ValidAfter  = DateTimeOffset.UtcNow.AddMinutes(-5),
+                                 ValidBefore = DateTimeOffset.UtcNow.AddHours(1)
+                             }.Sign(otherKey.PublicKeyBlob, caKey);
+
+            Assert.That(async () => await SignIn(node, "cs001", new CertifiedKey(otherKey, wrongCert)),
+                        Throws.InstanceOf<Exception>());
+
+        }
+
+        #endregion
+
     }
 
 }

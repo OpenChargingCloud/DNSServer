@@ -34,31 +34,48 @@ function asRecord(Record: Kept): Record<string, unknown> {
         class:  'IN',
         ttl:    Record.ttl,
         data:   dataOf(Record),
-        // What it is removed by: an MX or SRV record by the name it ends with.
         value:  [ 'A', 'AAAA', 'TXT', 'CNAME', 'PTR' ].includes(Record.type) ? Record.value
               : [ 'MX', 'SRV' ].includes(Record.type)                         ? Record.value.split(' ').at(-1)!
+              : [ 'TLSA', 'SSHFP' ].includes(Record.type)                     ? Record.value.split(' ').at(-1)!
+              : Record.type === 'CAA'                                         ? Record.value.split(' ').slice(2).join(' ').replace(/^"|"$/g, '')
+              : [ 'SVCB', 'HTTPS' ].includes(Record.type)                     ? Record.value.split(' ')[1]!
               : null,
         line:   `${Record.name} ${Record.ttl} IN ${Record.type} ${dataOf(Record)}`
     };
 }
 
-const keys: Record<string, string> = { a: 'address', aaaa: 'address', txt: 'text', cname: 'target', mx: 'exchange', srv: 'target', ptr: 'target' };
+const keys: Record<string, string> = {
+    a: 'address', aaaa: 'address', txt: 'text', cname: 'target', mx: 'exchange', srv: 'target', ptr: 'target',
+    caa: 'value', tlsa: 'certificateData', sshfp: 'fingerprint', svcb: 'target', https: 'target'
+};
 
-/** The numbers an MX or SRV record is sent with, before its name. */
-const numbers: Record<string, string[]> = { mx: [ 'preference' ], srv: [ 'priority', 'weight', 'port' ] };
+/** The numbers a record is sent with, before its main value. */
+const numbers: Record<string, string[]> = {
+    mx:    [ 'preference' ],
+    srv:   [ 'priority', 'weight', 'port' ],
+    caa:   [ 'flags' ],
+    tlsa:  [ 'usage', 'selector', 'matchingType' ],
+    sshfp: [ 'algorithm', 'fingerprintType' ],
+    svcb:  [ 'priority' ],
+    https: [ 'priority' ]
+};
 
 function dnsServer({ method, path, body }: Asked): unknown {
 
     if (method === 'GET' && path === '/dnsServer/records')
         return records.map(asRecord);
 
-    const added = /^\/dnsServer\/records\/(a|aaaa|txt|cname|mx|srv|ptr)$/.exec(path);
+    const added = /^\/dnsServer\/records\/(a|aaaa|txt|cname|mx|srv|ptr|caa|tlsa|sshfp|svcb|https)$/.exec(path);
 
     if (method === 'ADD' && added !== null) {
 
         const kind  = added[1]!;
         const sent  = body as Record<string, string>;
-        const value = [ ...(numbers[kind] ?? []).map(number => String(sent[number])), sent[keys[kind]!]! ].join(' ');
+        const value = kind === 'caa'
+                          ? `${sent.flags} ${sent.tag} "${sent.value}"`
+                          : (kind === 'svcb' || kind === 'https')
+                                ? [ String(sent.priority), sent.target!, ...(sent.params ? [ sent.params ] : []) ].join(' ')
+                                : [ ...(numbers[kind] ?? []).map(number => String(sent[number])), sent[keys[kind]!]! ].join(' ');
 
         if (kind === 'a' && !/^\d+\.\d+\.\d+\.\d+$/.test(value))
             return refused(400, `'${value}' is no IPv4 address.`);
@@ -71,17 +88,22 @@ function dnsServer({ method, path, body }: Asked): unknown {
 
     }
 
-    const removed = /^\/dnsServer\/records\/(a|aaaa|txt|cname|mx|srv|ptr)$/.exec(path);
+    const removed = /^\/dnsServer\/records\/(a|aaaa|txt|cname|mx|srv|ptr|caa|tlsa|sshfp|svcb|https)$/.exec(path);
 
     if (method === 'REMOVE' && removed !== null) {
 
-        const kind  = removed[1]!.toUpperCase();
-        const sent  = body as Record<string, string>;
-        const value = sent[keys[removed[1]!]!];
+        const kind    = removed[1]!.toUpperCase();
+        const sent    = body as Record<string, string>;
+        const rawData = sent.data;
+        const value   = sent[keys[removed[1]!]!];
 
-        records = records.filter(record => !(record.type === kind && record.name === sent.name && (value === undefined || asRecord(record).value === value)));
+        records = records.filter(record => !(record.type === kind &&
+                                             record.name === sent.name &&
+                                             (rawData !== undefined
+                                                  ? dataOf(record) === rawData
+                                                  : (value === undefined || asRecord(record).value === value))));
 
-        return { said: `${sent.name} no longer answers with ${value}.`, note: null, records: records.map(asRecord) };
+        return { said: `${sent.name} no longer answers with ${rawData ?? value}.`, note: null, records: records.map(asRecord) };
 
     }
 
@@ -255,19 +277,94 @@ describe('the records', () => {
 
     });
 
-    it('removes an MX record by its mail exchange', async () => {
+    it('removes an MX or SRV record by its exact RDATA so sibling records pointing to the same host remain', async () => {
 
-        records = [ { name: 'example.org.', type: 'MX', ttl: 3600, value: '10 mail.example.org.' },
-                    { name: 'example.org.', type: 'MX', ttl: 3600, value: '20 backup.example.org.' } ];
+        records = [ { name: 'example.org.',            type: 'MX',  ttl: 3600, value: '10 mail.example.org.' },
+                    { name: 'example.org.',            type: 'MX',  ttl: 3600, value: '20 backup.example.org.' },
+                    { name: '_ocpp._tcp.example.org.', type: 'SRV', ttl: 3600, value: '0 5 443 csms.example.org.' },
+                    { name: '_ocpp._tcp.example.org.', type: 'SRV', ttl: 3600, value: '0 5 8443 csms.example.org.' } ];
 
         const root = await open(recordsPage, '/dnsServer/records', mayEdit,
-                                dnsServer, root => root.querySelectorAll('tr[data-record]').length === 2);
+                                dnsServer, root => root.querySelectorAll('tr[data-record]').length === 4);
 
         root.querySelector<HTMLButtonElement>('button[data-remove="example.org. MX backup.example.org."]')!.click();
 
-        await until(() => root.querySelectorAll('tr[data-record]').length === 1, 'the record was not removed');
+        await until(() => root.querySelectorAll('tr[data-record]').length === 3, 'the MX record was not removed');
 
-        assert.deepEqual(sent(), [ { method: 'REMOVE', path: '/dnsServer/records/mx', body: { name: 'example.org.', exchange: 'backup.example.org.' } } ]);
+        root.querySelector<HTMLButtonElement>('tr[data-record*=" 443 csms.example.org."] button')!.click();
+
+        await until(() => root.querySelectorAll('tr[data-record]').length === 2, 'the SRV record was not removed');
+
+        assert.deepEqual(sent(), [
+            { method: 'REMOVE', path: '/dnsServer/records/mx',  body: { name: 'example.org.', exchange: 'backup.example.org.', data: '20 backup.example.org.' } },
+            { method: 'REMOVE', path: '/dnsServer/records/srv', body: { name: '_ocpp._tcp.example.org.', target: 'csms.example.org.', data: '0 5 443 csms.example.org.' } }
+        ]);
+
+        assert.notEqual(root.querySelector('tr[data-record*=" 8443 csms.example.org."]'), null, 'the sibling SRV record on port 8443 went too');
+
+    });
+
+    it('adds CAA, TLSA, SSHFP, SVCB and HTTPS records', async () => {
+
+        records = [];
+        const hex32 = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+        const root = await open(recordsPage, '/dnsServer/records', mayEdit,
+                                dnsServer, root => root.querySelector('#add-record') !== null);
+
+        change(field<HTMLSelectElement>(root, '#add-record', 'type'), 'CAA');
+        await until(() => root.querySelector('#add-record input[name="tag"]') !== null, 'CAA tag field missing');
+        type(field(root, '#add-record', 'name'),  'example.org');
+        type(field(root, '#add-record', 'flags'), '0');
+        type(field(root, '#add-record', 'tag'),   'issue');
+        type(field(root, '#add-record', 'data'),  'letsencrypt.org');
+        submit(root, '#add-record');
+        await until(() => root.querySelectorAll('tr[data-record]').length === 1, 'CAA not drawn');
+
+        change(field<HTMLSelectElement>(root, '#add-record', 'type'), 'TLSA');
+        await until(() => root.querySelector('#add-record input[name="matchingType"]') !== null, 'TLSA matchingType missing');
+        type(field(root, '#add-record', 'name'),         '_443._tcp.example.org');
+        type(field(root, '#add-record', 'usage'),        '3');
+        type(field(root, '#add-record', 'selector'),     '1');
+        type(field(root, '#add-record', 'matchingType'), '1');
+        type(field(root, '#add-record', 'data'),         hex32);
+        submit(root, '#add-record');
+        await until(() => root.querySelectorAll('tr[data-record]').length === 2, 'TLSA not drawn');
+
+        change(field<HTMLSelectElement>(root, '#add-record', 'type'), 'SSHFP');
+        await until(() => root.querySelector('#add-record input[name="fingerprintType"]') !== null, 'SSHFP fingerprintType missing');
+        type(field(root, '#add-record', 'name'),            'host.example.org');
+        type(field(root, '#add-record', 'algorithm'),       '4');
+        type(field(root, '#add-record', 'fingerprintType'), '2');
+        type(field(root, '#add-record', 'data'),            hex32);
+        submit(root, '#add-record');
+        await until(() => root.querySelectorAll('tr[data-record]').length === 3, 'SSHFP not drawn');
+
+        change(field<HTMLSelectElement>(root, '#add-record', 'type'), 'SVCB');
+        await until(() => root.querySelector('#add-record input[name="params"]') !== null, 'SVCB params field missing');
+        type(field(root, '#add-record', 'name'),     '_dns.resolver.arpa');
+        type(field(root, '#add-record', 'priority'), '1');
+        type(field(root, '#add-record', 'data'),     'dns.example.org');
+        type(field(root, '#add-record', 'params'),   'alpn=dot port=853');
+        submit(root, '#add-record');
+        await until(() => root.querySelectorAll('tr[data-record]').length === 4, 'SVCB not drawn');
+
+        change(field<HTMLSelectElement>(root, '#add-record', 'type'), 'HTTPS');
+        await until(() => field<HTMLSelectElement>(root, '#add-record', 'type').value === 'HTTPS', 'HTTPS not selected');
+        type(field(root, '#add-record', 'name'),     'example.org');
+        type(field(root, '#add-record', 'priority'), '1');
+        type(field(root, '#add-record', 'data'),     '.');
+        type(field(root, '#add-record', 'params'),   'alpn="h2,h3" port=8443');
+        submit(root, '#add-record');
+        await until(() => root.querySelectorAll('tr[data-record]').length === 5, 'HTTPS not drawn');
+
+        assert.deepEqual(sent(), [
+            { method: 'ADD', path: '/dnsServer/records/caa',   body: { name: 'example.org', flags: 0, tag: 'issue', value: 'letsencrypt.org' } },
+            { method: 'ADD', path: '/dnsServer/records/tlsa',  body: { name: '_443._tcp.example.org', usage: 3, selector: 1, matchingType: 1, certificateData: hex32 } },
+            { method: 'ADD', path: '/dnsServer/records/sshfp', body: { name: 'host.example.org', algorithm: 4, fingerprintType: 2, fingerprint: hex32 } },
+            { method: 'ADD', path: '/dnsServer/records/svcb',  body: { name: '_dns.resolver.arpa', priority: 1, target: 'dns.example.org', params: 'alpn=dot port=853' } },
+            { method: 'ADD', path: '/dnsServer/records/https', body: { name: 'example.org', priority: 1, target: '.', params: 'alpn="h2,h3" port=8443' } }
+        ]);
 
     });
 
@@ -291,16 +388,16 @@ describe('the records', () => {
 
     it('removes an A record after asking, and leaves the others', async () => {
 
-        records = [ { name: 'host.example.org.', type: 'A',    ttl: 300,  value: '192.0.2.1' },
-                    { name: 'host.example.org.', type: 'A',    ttl: 300,  value: '192.0.2.2' },
-                    { name: 'mail.example.org.', type: 'AAAA', ttl: 3600, value: '2001:db8::25' },
-                    { name: 'example.org.',      type: 'CAA',  ttl: 3600, value: '0 issue "letsencrypt.org"' } ];
+        records = [ { name: 'host.example.org.', type: 'A',     ttl: 300,  value: '192.0.2.1' },
+                    { name: 'host.example.org.', type: 'A',     ttl: 300,  value: '192.0.2.2' },
+                    { name: 'mail.example.org.', type: 'AAAA',  ttl: 3600, value: '2001:db8::25' },
+                    { name: 'example.org.',      type: 'NAPTR', ttl: 3600, value: '10 100 "u" "E2U+sip" "!^.*$!sip:info@example.org!" .' } ];
 
         const root = await open(recordsPage, '/dnsServer/records', mayEdit,
                                 dnsServer, root => root.querySelectorAll('tr[data-record]').length === 4);
 
         assert.notEqual(root.querySelector('tr[data-record^="mail.example.org."] button'), null, 'an AAAA record cannot be removed here');
-        assert.equal   (root.querySelector('tr[data-record^="example.org."] button'),      null, 'a CAA record can be removed here');
+        assert.equal   (root.querySelector('tr[data-record^="example.org."] button'),      null, 'a NAPTR record can be removed here');
 
         root.querySelector<HTMLButtonElement>('button[data-remove="host.example.org. A 192.0.2.1"]')!.click();
 

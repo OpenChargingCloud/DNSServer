@@ -595,6 +595,144 @@ namespace cloud.charging.open.DNSServer.Tests
 
         #endregion
 
+        #region NewRecordTypes_ExactRowRemoval_Forwarding_AndEncryptedDNS_OverTheJSONAPI()
+
+        [Test]
+        public async Task NewRecordTypes_ExactRowRemoval_Forwarding_AndEncryptedDNS_OverTheJSONAPI()
+        {
+
+            using var http = await SignedIn();
+            var hex32      = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+            var (caaStatus,   _) = await Send(http, ADD, "api/v1/dnsServer/records/caa",
+                                              new JObject(new JProperty("name",  "example.org"),
+                                                          new JProperty("flags", 0),
+                                                          new JProperty("tag",   "issue"),
+                                                          new JProperty("value", "letsencrypt.org")));
+
+            var (tlsaStatus,  _) = await Send(http, ADD, "api/v1/dnsServer/records/tlsa",
+                                              new JObject(new JProperty("name",            "_443._tcp.example.org"),
+                                                          new JProperty("usage",           3),
+                                                          new JProperty("selector",        1),
+                                                          new JProperty("matchingType",    1),
+                                                          new JProperty("certificateData", hex32)));
+
+            var (sshfpStatus, _) = await Send(http, ADD, "api/v1/dnsServer/records/sshfp",
+                                              new JObject(new JProperty("name",            "host.example.org"),
+                                                          new JProperty("algorithm",       4),
+                                                          new JProperty("fingerprintType", 2),
+                                                          new JProperty("fingerprint",     hex32)));
+
+            var (httpsStatus, _) = await Send(http, ADD, "api/v1/dnsServer/records/https",
+                                              new JObject(new JProperty("name",     "example.org"),
+                                                          new JProperty("priority", 1),
+                                                          new JProperty("target",   "."),
+                                                          new JProperty("params",   "alpn=\"h2,h3\" port=8443")));
+
+            // Two SRV records pointing to the same target on different ports:
+            // REMOVE with "data" deletes only the requested row.
+            await Send(http, ADD, "api/v1/dnsServer/records/srv",
+                       new JObject(new JProperty("name", "_ocpp._tcp.example.org"), new JProperty("priority", 0), new JProperty("weight", 5), new JProperty("port", 443),  new JProperty("target", "csms.example.org")));
+            await Send(http, ADD, "api/v1/dnsServer/records/srv",
+                       new JObject(new JProperty("name", "_ocpp._tcp.example.org"), new JProperty("priority", 0), new JProperty("weight", 5), new JProperty("port", 8443), new JProperty("target", "csms.example.org")));
+
+            var (srvRemoved, srvAfter) = await Send(http, REMOVE, "api/v1/dnsServer/records/srv",
+                                                    new JObject(new JProperty("name",   "_ocpp._tcp.example.org."),
+                                                                new JProperty("target", "csms.example.org."),
+                                                                new JProperty("data",   "0 5 443 csms.example.org.")));
+
+            var (fwdStatus, fwdBody)   = await Send(http, HttpMethod.Put, "api/v1/dnsServer/forward",
+                                                    new JObject(new JProperty("enabled",        true),
+                                                                new JProperty("timeout",        "5s"),
+                                                                new JProperty("serveLinkLocal", true)));
+
+            var dotPort = TestPorts.Free().ToUInt16();
+            var dohPort = TestPorts.Free().ToUInt16();
+            var (tlsStatus, tlsBody)   = await Send(http, HttpMethod.Put, "api/v1/dnsServer/tls",
+                                                    new JObject(new JProperty("dot", new JObject(new JProperty("enabled", true), new JProperty("port", dotPort))),
+                                                                new JProperty("doh", new JObject(new JProperty("enabled", true), new JProperty("port", dohPort), new JProperty("path", "/dns-query")))));
+
+            Assert.Multiple(() => {
+                Assert.That(caaStatus,   Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(tlsaStatus,  Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(sshfpStatus, Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(httpsStatus, Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(srvRemoved,  Is.EqualTo(HttpStatusCode.OK), srvAfter.ToString());
+                Assert.That(srvAfter["records"]!.Count(r => r["type"]!.Value<String>() == "SRV"), Is.EqualTo(1));
+                Assert.That(fwdStatus,   Is.EqualTo(HttpStatusCode.OK), fwdBody.ToString());
+                Assert.That(fwdBody["forward"]!["enabled"]!.Value<Boolean>(), Is.True);
+                Assert.That(fwdBody["serveLinkLocal"]!.Value<Boolean>(),      Is.True);
+                Assert.That(tlsStatus,   Is.EqualTo(HttpStatusCode.OK), tlsBody.ToString());
+                Assert.That(tlsBody["dot"]!["enabled"]!.Value<Boolean>(),     Is.True);
+                Assert.That(tlsBody["doh"]!["enabled"]!.Value<Boolean>(),     Is.True);
+            });
+
+        }
+
+        #endregion
+
+        #region SOA_SecondaryZones_AndRateLimitAreManagedOverTheJSONAPI()
+
+        [Test]
+        public async Task SOA_SecondaryZones_AndRateLimitAreManagedOverTheJSONAPI()
+        {
+
+            using var http = await SignedIn();
+
+            // 1. Primary zone + runtime SOA update via PUT api/v1/dnsServer/zones/soa.
+            var (primaryAdded, _) = await Send(http, ADD, "api/v1/dnsServer/zones",
+                                               new JObject(new JProperty("name", "primary.example.org")));
+
+            var (soaUpdated, soaBody) = await Send(http, HttpMethod.Put, "api/v1/dnsServer/zones/soa",
+                                                   new JObject(new JProperty("name",        "primary.example.org."),
+                                                               new JProperty("nameServers", new JArray("ns1.example.net", "ns2.example.net")),
+                                                               new JProperty("hostmaster",  "dnsadmin@example.org"),
+                                                               new JProperty("refresh",     3600),
+                                                               new JProperty("retry",       900),
+                                                               new JProperty("expire",      604800),
+                                                               new JProperty("minimum",     300)));
+
+            // 2. Secondary zone add, primaries update, and refresh attempt over HTTP API.
+            var (secAdded, secAddBody) = await Send(http, ADD, "api/v1/dnsServer/zones",
+                                                    new JObject(new JProperty("name",      "mirror.example.org"),
+                                                                new JProperty("primaries", new JArray("127.0.0.1:1"))));
+
+            var (primUpdated, primBody) = await Send(http, HttpMethod.Put, "api/v1/dnsServer/zones/primaries",
+                                                     new JObject(new JProperty("name",      "mirror.example.org."),
+                                                                 new JProperty("primaries", new JArray("127.0.0.1:2"))));
+
+            var (refreshed, refreshBody) = await Send(http, HttpMethod.Post, "api/v1/dnsServer/zones/refresh",
+                                                      new JObject(new JProperty("name", "mirror.example.org.")));
+
+            // 3. Rate-limit update via PUT api/v1/dnsServer/rateLimit.
+            var (rlStatus, rlBody) = await Send(http, HttpMethod.Put, "api/v1/dnsServer/rateLimit",
+                                                new JObject(new JProperty("enabled",            true),
+                                                            new JProperty("responsesPerSecond", 40),
+                                                            new JProperty("slip",               4),
+                                                            new JProperty("maxTCPConnections",  128)));
+
+            Assert.Multiple(() => {
+                Assert.That(primaryAdded,                                                                 Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(soaUpdated,                                                                   Is.EqualTo(HttpStatusCode.OK), soaBody.ToString());
+                Assert.That(soaBody["zones"]![0]!["hostmaster"]!.Value<String>(),                         Is.EqualTo("dnsadmin@example.org"));
+                Assert.That(soaBody["zones"]![0]!["refresh"]!.Value<Int64>(),                             Is.EqualTo(3600));
+                Assert.That(secAdded,                                                                     Is.EqualTo(HttpStatusCode.OK), secAddBody.ToString());
+                Assert.That(secAddBody["zones"]!.First(z => z["name"]!.Value<String>() == "mirror.example.org.")["role"]!.Value<String>(), Is.EqualTo("secondary"));
+                Assert.That(primUpdated,                                                                  Is.EqualTo(HttpStatusCode.OK), primBody.ToString());
+                Assert.That(refreshed,                                                                    Is.EqualTo(HttpStatusCode.BadGateway), refreshBody.ToString());
+                Assert.That(refreshBody["error"]!.Value<String>(),                                        Does.Contain("mirror.example.org."));
+                Assert.That(rlStatus,                                                                     Is.EqualTo(HttpStatusCode.OK), rlBody.ToString());
+                Assert.That(rlBody["rateLimit"]!["enabled"]!.Value<Boolean>(),                            Is.True);
+                Assert.That(rlBody["rateLimit"]!["responsesPerSecond"]!.Value<Int32>(),                   Is.EqualTo(40));
+                Assert.That(rlBody["rateLimit"]!["slip"]!.Value<Int32>(),                                 Is.EqualTo(4));
+                Assert.That(rlBody["rateLimit"]!["maxTCPConnections"]!.Value<Int32>(),                    Is.EqualTo(128));
+                Assert.That(rlBody["metrics"],                                                            Is.Not.Null);
+            });
+
+        }
+
+        #endregion
+
     }
 
 }

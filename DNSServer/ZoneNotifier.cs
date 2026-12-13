@@ -80,7 +80,7 @@ namespace cloud.charging.open.DNSServer
     /// </para>
     /// </remarks>
     /// <param name="TTL">The TTL of the SOA it carries.</param>
-    public sealed class ZoneNotifier(TimeSpan TTL)
+    public sealed class ZoneNotifier(TimeSpan TTL) : IDisposable
     {
 
         #region Data
@@ -95,8 +95,14 @@ namespace cloud.charging.open.DNSServer
         /// </summary>
         public static TimeSpan FirstWait { get; set; } = TimeSpan.FromSeconds(2);
 
-        private readonly ConcurrentDictionary<String, ZoneNotify>  lastNotifies  = new (StringComparer.Ordinal);
-        private readonly CancellationTokenSource                   stopping      = new ();
+        private sealed record InFlightNotify(Int64                    Generation,
+                                             CancellationTokenSource  Cancel);
+
+        private readonly ConcurrentDictionary<String, ZoneNotify>      lastNotifies  = new (StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<String, InFlightNotify>  inFlight      = new (StringComparer.Ordinal);
+        private readonly CancellationTokenSource                       stopping      = new ();
+        private          Int64                                         generations;
+        private          Int32                                         disposed;
 
         #endregion
 
@@ -167,30 +173,64 @@ namespace cloud.charging.open.DNSServer
 
         /// <summary>
         /// One secondary told of the serial of one zone: sent, and sent again
-        /// until it answers - whether it did.
+        /// until it answers - whether it did. A newer serial for the same zone
+        /// and secondary ends an older NOTIFY still waiting for an answer.
         /// </summary>
         public async Task<Boolean> NotifyAsync(Zone        Zone,
                                                IPEndPoint  Target)
         {
 
-            var to       = Zone.TextOf(Target);
-            var id       = (UInt16) Random.Shared.Next(0, UInt16.MaxValue + 1);
-            var message  = Message(Zone, id);
-            var key      = $"{Zone.Apex} {to}";
-            var at       = DateTimeOffset.UtcNow;
-            var wait     = FirstWait;
+            if (Volatile.Read(ref disposed) != 0)
+                return false;
+
+            var to          = Zone.TextOf(Target);
+            var id          = (UInt16) Random.Shared.Next(0, UInt16.MaxValue + 1);
+            var message     = Message(Zone, id);
+            var key         = $"{Zone.Apex} {to}";
+            var at          = DateTimeOffset.UtcNow;
+            var wait        = FirstWait;
+            var generation  = Interlocked.Increment(ref generations);
+
+            CancellationTokenSource runCancel;
+
+            try
+            {
+                runCancel = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+
+            var current = new InFlightNotify(generation, runCancel);
+
+            inFlight.AddOrUpdate(
+                key,
+                current,
+                (_, previous) => {
+                    try { previous.Cancel.Cancel(); } catch (ObjectDisposedException) { }
+                    return current;
+                }
+            );
+
+            void RecordIfLatest(ZoneNotify Result)
+            {
+                if (inFlight.TryGetValue(key, out var active) && active.Generation == generation)
+                    lastNotifies[key] = Result;
+            }
 
             try
             {
 
+                using var _   = runCancel;
                 using var udp = new UdpClient(Target.AddressFamily);
 
                 for (var tries = 1; tries <= MaxTries; tries++)
                 {
 
-                    await udp.SendAsync(message, Target, stopping.Token).ConfigureAwait(false);
+                    await udp.SendAsync(message, Target, runCancel.Token).ConfigureAwait(false);
 
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(runCancel.Token);
                     timeout.CancelAfter(wait);
 
                     try
@@ -208,7 +248,7 @@ namespace cloud.charging.open.DNSServer
                                 ((answer.Buffer[2] >> 3) & 0x0F) == 4)
                             {
 
-                                lastNotifies[key] = new ZoneNotify(at, to, Zone.Serial, true, tries);
+                                RecordIfLatest(new ZoneNotify(at, to, Zone.Serial, true, tries));
 
                                 Say(LogLevel.Info, $"NOTIFY of {Zone.Name.FullName}, serial {Zone.Serial}, answered by {to}" +
                                                    (tries > 1 ? $" at the {tries}. try." : "."));
@@ -220,20 +260,20 @@ namespace cloud.charging.open.DNSServer
                         }
 
                     }
-                    catch (OperationCanceledException) when (!stopping.IsCancellationRequested)
+                    catch (OperationCanceledException) when (!runCancel.IsCancellationRequested)
                     {
                         wait *= 2;
                     }
                     catch (SocketException)
                     {
                         // ICMP said nobody listens there - as good as no answer.
-                        await Task.Delay(wait, stopping.Token).ConfigureAwait(false);
+                        await Task.Delay(wait, runCancel.Token).ConfigureAwait(false);
                         wait *= 2;
                     }
 
                 }
 
-                lastNotifies[key] = new ZoneNotify(at, to, Zone.Serial, false, MaxTries);
+                RecordIfLatest(new ZoneNotify(at, to, Zone.Serial, false, MaxTries));
 
                 Say(LogLevel.Warning, $"NOTIFY of {Zone.Name.FullName}, serial {Zone.Serial}, not answered by {to} after {MaxTries} tries: " +
                                       "it asks for the zone at its next refresh, or not at all where it does not know of it.");
@@ -248,12 +288,16 @@ namespace cloud.charging.open.DNSServer
             catch (Exception e)
             {
 
-                lastNotifies[key] = new ZoneNotify(at, to, Zone.Serial, false, 0);
+                RecordIfLatest(new ZoneNotify(at, to, Zone.Serial, false, 0));
 
                 Say(LogLevel.Warning, $"NOTIFY of {Zone.Name.FullName} could not be sent to {to}: {e.Message}");
 
                 return false;
 
+            }
+            finally
+            {
+                inFlight.TryRemove(new KeyValuePair<String, InFlightNotify>(key, current));
             }
 
         }
@@ -295,13 +339,31 @@ namespace cloud.charging.open.DNSServer
 
         #endregion
 
-        #region Stop()
+        #region Stop() / Dispose()
 
         /// <summary>
         /// Every NOTIFY not answered yet given up.
         /// </summary>
         public void Stop()
-            => stopping.Cancel();
+        {
+            try
+            {
+                stopping.Cancel();
+            }
+            catch (ObjectDisposedException)
+            { }
+        }
+
+        public void Dispose()
+        {
+
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                return;
+
+            Stop();
+            stopping.Dispose();
+
+        }
 
         #endregion
 

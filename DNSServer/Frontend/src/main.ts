@@ -38,13 +38,15 @@ startNode({
             nodeMenu.nts,
             nodeMenu.ssh,
             { ...nodeMenu.certificates, label: 'Trusted certificates' },
-            nodeMenu.identities
+            nodeMenu.identities,
+            nodeMenu.serverIdentities
         ]),
         nodeMenu.logs
     ],
 
-    // The node's own store is what this server believes: the roots of the
-    // name and time servers it asks itself.
+    // The node's own store is what this server believes - the roots of the
+    // name and time servers it asks itself - and the server identities it
+    // presents on DoT ('dot'), DoH ('doh') and HTTPS ('web').
     certificates: {
         title:  'Trusted certificates',
         hints: {
@@ -53,8 +55,9 @@ startNode({
                 asks itself, with a CA of its own - or a self-signed certificate - is reached through one of these.
             `,
             presents:  html`
-                What it will show a server that asks who it is, with its private key. Kept for when this DNS server
-                connects to one that does; nothing here presents it yet.
+                What this DNS server shows as a client when an upstream server asks who it is, with its private key.
+                The TLS server certificates presented to DNS clients on DoT (<code>dot</code>), DoH (<code>doh</code>)
+                and the web interface (<code>web</code>) live under Server identities.
             `
         }
     },

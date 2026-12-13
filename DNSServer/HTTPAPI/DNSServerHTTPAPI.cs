@@ -39,11 +39,13 @@ namespace cloud.charging.open.DNSServer
     /// </summary>
     /// <remarks>
     /// <list type="bullet">
-    ///   <item>GET  /api/v1/dnsServer                  - how the name server stands: where it listens, how many records it answers with, and how much it answered.</item>
-    ///   <item>GET  /api/v1/dnsServer/settings         - the "dnsServer" section as it is in effect, the switches of this start included.</item>
-    ///   <item>GET  /api/v1/dnsServer/records                 - every record: its name, type, class, TTL, data and value, and its zone-file line.</item>
-    ///   <item>ADD    /api/v1/dnsServer/records/{type}        - { "name", "address" | "text" | "target" | "preference" and "exchange" | "priority", "weight", "port" and "target", "ttl"? }: the name answers with the record as well - answered with { "said", "note", "records" }.</item>
-    ///   <item>REMOVE /api/v1/dnsServer/records/{type}        - { "name", "address" | "text" | "target" | "exchange"? }: the name no longer answers with the record, or with any of the type - answered with { "said", "records" }.</item>
+    ///   <item>GET    /api/v1/dnsServer                       - how the name server stands: where it listens, encrypted transports, upstream forwarding, how many records it answers with, and how much it answered.</item>
+    ///   <item>GET    /api/v1/dnsServer/settings              - the "dnsServer" section as it is in effect, the switches of this start included.</item>
+    ///   <item>PUT    /api/v1/dnsServer/forward               - { "enabled"?, "timeout"?, "serveLinkLocal"? }: upstream DNS forwarding (split-horizon DNS) and unicast .local serving - answered as GET /api/v1/dnsServer.</item>
+    ///   <item>PUT    /api/v1/dnsServer/tls                   - { "dot"?: { "enabled"?, "port"?, "certificate"? }, "doh"?: { "enabled"?, "port"?, "path"?, "http2"?, "http1Port"?, "certificate"? } }: DNS over TLS (RFC 7858) and DNS over HTTPS (RFC 8484) - answered as GET /api/v1/dnsServer.</item>
+    ///   <item>GET    /api/v1/dnsServer/records               - every record: its name, type, class, TTL, data and value, and its zone-file line.</item>
+    ///   <item>ADD    /api/v1/dnsServer/records/{type}        - the name answers with the record as well - answered with { "said", "note", "records" }.</item>
+    ///   <item>REMOVE /api/v1/dnsServer/records/{type}        - the name no longer answers with the record, or with any of the type - answered with { "said", "records" }.</item>
     ///   <item>GET    /api/v1/dnsServer/zones                 - every zone the name server is authoritative for: its name, name servers, hostmaster, serial and timers, the SOA and NS records it makes, and a "note" on what it lacks.</item>
     ///   <item>ADD    /api/v1/dnsServer/zones                 - { "name", "nameServers"? }: the name server is authoritative for the zone from now on - answered with { "said", "note", "zones" }.</item>
     ///   <item>REMOVE /api/v1/dnsServer/zones                 - { "name" }: it no longer is; its records stay - answered with { "said", "zones" }.</item>
@@ -51,12 +53,7 @@ namespace cloud.charging.open.DNSServer
     ///   <item>GET    /api/v1/dnsServer/ssh                   - DNS over SSH, the DNS clients with their keys, and what each login asked over SSH since the start.</item>
     ///   <item>PUT    /api/v1/dnsServer/ssh                   - { "enabled"?, "clients"?: [ { "name", "keys", "enabled" } ] }: DNS over SSH, and who may ask there - answered as GET.</item>
     /// </list>
-    /// {type} is a, aaaa, txt, cname, mx, srv or ptr; A and AAAA records carry
-    /// an "address", TXT records a "text", taken as it is, a CNAME the "target"
-    /// it is an alias of, an MX record its "preference" and "exchange", an SRV
-    /// record its "priority", "weight", "port" and "target", and a PTR record
-    /// the "target" it points to - its "name" may be an address. An MX record
-    /// is removed by its "exchange", an SRV or PTR record by its "target".
+    /// {type} is a, aaaa, txt, cname, mx, srv, ptr, caa, tlsa, sshfp, svcb or https.
     /// A change is in effect at once and written to the configuration file;
     /// one that could not be written is not in effect either.
     /// </remarks>
@@ -113,11 +110,17 @@ namespace cloud.charging.open.DNSServer
 
             AddHandler(root,                         GetStatus,     HTTPMethod.GET);
             AddHandler(root + "/settings",           GetSettings,   HTTPMethod.GET);
+            AddHandler(root + "/forward",            PutForward,    HTTPMethod.PUT);
+            AddHandler(root + "/tls",                PutTLS,        HTTPMethod.PUT);
+            AddHandler(root + "/rateLimit",          PutRateLimit,  HTTPMethod.PUT);
             AddHandler(root + "/records",            GetRecords,    HTTPMethod.GET);
             AddHandler(root + "/zones",              GetZones,      HTTPMethod.GET);
             AddHandler(root + "/zones",              AddZone,       HTTPMethod.ADD);
             AddHandler(root + "/zones",              RemoveZone,    REMOVE);
             AddHandler(root + "/zones/transfer",     PutTransfer,   HTTPMethod.PUT);
+            AddHandler(root + "/zones/soa",          PutZoneSOA,    HTTPMethod.PUT);
+            AddHandler(root + "/zones/primaries",    PutPrimaries,  HTTPMethod.PUT);
+            AddHandler(root + "/zones/refresh",      PostRefresh,   HTTPMethod.POST);
             AddHandler(root + "/ssh",                GetSSH,        HTTPMethod.GET);
             AddHandler(root + "/ssh",                PutSSH,        HTTPMethod.PUT);
 
@@ -211,6 +214,38 @@ namespace cloud.charging.open.DNSServer
             if (!TryText(json, "name", true, true, out var name, out var problem))
                 return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, problem));
 
+            if (UnknownKeyOf(json, "name", "nameServers", "primaries", "primaryKey") is String unknownZoneKey)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                                 $"\"{unknownZoneKey}\" is no key of ADD /v1/dnsServer/zones: \"name\", \"nameServers\", \"primaries\", \"primaryKey\"."));
+
+            if (json["primaries"] is JToken primariesToken && primariesToken.Type != JTokenType.Null)
+            {
+
+                if (primariesToken is not JArray primariesArray ||
+                    primariesArray.Any(entry => entry.Type != JTokenType.String))
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"primaries\" is a list of primary server addresses."));
+
+                if (json["nameServers"] is JToken nsTok && nsTok.Type != JTokenType.Null)
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "A secondary zone takes \"primaries\" rather than \"nameServers\": its NS records come from its primary."));
+
+                String? primaryKey = null;
+
+                if (json["primaryKey"] is JToken keyTok && keyTok.Type != JTokenType.Null)
+                {
+                    if (keyTok.Type != JTokenType.String)
+                        return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"primaryKey\" is the name of a TSIG key."));
+                    primaryKey = keyTok.Value<String>();
+                }
+
+                var primaries = primariesArray.Select(entry => entry.Value<String>()!).ToList();
+
+                return Task.FromResult(Answer(Request, DNSServer.AddSecondaryZone(name!, primaries, primaryKey, user.Id.ToString()), Zones: true));
+
+            }
+
+            if (json["primaryKey"] is JToken orphanKey && orphanKey.Type != JTokenType.Null)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"primaryKey\" is only for a secondary zone with \"primaries\"."));
+
             var nameServers = new List<String>();
 
             if (json["nameServers"] is JToken nameServersToken && nameServersToken.Type != JTokenType.Null)
@@ -288,6 +323,9 @@ namespace cloud.charging.open.DNSServer
             if (!TryParseJSONObject(Request, out var json, out var badRequest))
                 return Task.FromResult(badRequest);
 
+            if (UnknownKeyOf(json, "enabled", "clients") is String unknownKey)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, $"\"{unknownKey}\" is no key of /v1/dnsServer/ssh: \"enabled\", \"clients\"."));
+
             Boolean? enabled = null;
 
             if (json["enabled"] is JToken enabledToken && enabledToken.Type != JTokenType.Null)
@@ -319,7 +357,7 @@ namespace cloud.charging.open.DNSServer
                     if (clients.Any(known => String.Equals(known.Name, client.Name, StringComparison.OrdinalIgnoreCase)))
                         return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, $"The DNS client '{client.Name}' is listed twice."));
 
-                    if (!DNSServer.SSHClients.Knows(User_Id.Parse(client.Name)) &&
+                    if (!DNSServer.SSHClients.Knows(User_Id.Parse(client.Name), IgnoreCase: true) &&
                         DNSServer.ExtAPI.TryGetUser(User_Id.Parse(client.Name), out _))
                         return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest,
                                                          $"'{client.Name}' is an account of this {DNSServer.Kind.Name} already, and a name that is both is let in as neither. Choose another name."));
@@ -333,25 +371,215 @@ namespace cloud.charging.open.DNSServer
             if (enabled is Boolean on && on != DNSServer.Settings.SSHEnabled)
             {
 
-                if (!DNSServer.TrySetSSHEnabled(on, out var notSaved))
+                if (!DNSServer.TrySetSSHEnabled(on, out var notSaved, user.Id.ToString()))
                     return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.InternalServerError, notSaved));
-
-                Log.Notice($"'{user.Id}' switched DNS over SSH {(on ? "on" : "off")}.", "dnsserver", "ssh");
 
             }
 
             if (clients is not null)
             {
 
-                if (!DNSServer.TrySetSSHClients(clients, out var notSaved))
+                if (!DNSServer.TrySetSSHClients(clients, out var notSaved, user.Id.ToString()))
                     return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.InternalServerError, notSaved));
-
-                Log.Notice($"'{user.Id}' set the DNS clients that may ask over SSH: {(clients.Count == 0 ? "none" : String.Join(", ", clients.Select(client => client.Name)))}.",
-                           "dnsserver", "ssh", "auth");
 
             }
 
             return Task.FromResult(JSONResponse(Request, HTTPStatusCode.OK, DNSServer.SSHJSON()));
+
+        }
+
+        #endregion
+
+        #region (private) PutForward(Request) / PutTLS(Request)
+
+        /// <summary>
+        /// Upstream DNS forwarding (split-horizon DNS) and unicast .local
+        /// serving switched on or off.
+        /// </summary>
+        private Task<HTTPResponse> PutForward(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(DNSServerAccess.NameServer), true, out var user, out var refused))
+                return Task.FromResult(refused);
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return Task.FromResult(badRequest);
+
+            if (UnknownKeyOf(json, "enabled", "timeout", "serveLinkLocal") is String unknownKey)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                                 $"\"{unknownKey}\" is no key of /v1/dnsServer/forward: \"enabled\", \"timeout\", \"serveLinkLocal\"."));
+
+            Boolean?  enabled         = null;
+            TimeSpan? timeout         = null;
+            var       clearTimeout    = false;
+            Boolean?  serveLinkLocal  = null;
+
+            if (json.TryGetValue("enabled", out var enabledToken) && enabledToken.Type != JTokenType.Null)
+            {
+
+                if (enabledToken.Type != JTokenType.Boolean)
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"enabled\" is true or false."));
+
+                enabled = enabledToken.Value<Boolean>();
+
+            }
+
+            if (json.TryGetValue("timeout", out var timeoutToken))
+            {
+
+                if (timeoutToken.Type == JTokenType.Null ||
+                    (timeoutToken.Type == JTokenType.String && String.IsNullOrWhiteSpace(timeoutToken.Value<String>())))
+                {
+                    clearTimeout = true;
+                }
+                else if (timeoutToken.Type is not (JTokenType.Integer or JTokenType.String) ||
+                         !DNSServerSettings.TryParseTTL(timeoutToken.ToString(), out var parsedTimeout) ||
+                         parsedTimeout <= TimeSpan.Zero ||
+                         parsedTimeout > TimeSpan.FromMinutes(5))
+                {
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                                     "\"timeout\" is a positive duration up to 5m (e.g. 5 or \"5s\"), or null for the DNS client's default."));
+                }
+                else
+                    timeout = parsedTimeout;
+
+            }
+
+            if (json.TryGetValue("serveLinkLocal", out var linkLocalToken) && linkLocalToken.Type != JTokenType.Null)
+            {
+
+                if (linkLocalToken.Type != JTokenType.Boolean)
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"serveLinkLocal\" is true or false."));
+
+                serveLinkLocal = linkLocalToken.Value<Boolean>();
+
+            }
+
+            if (enabled is null && timeout is null && !clearTimeout && serveLinkLocal is null)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                                 "Nothing to change: \"enabled\", \"timeout\" or \"serveLinkLocal\"."));
+
+            if ((enabled is not null || timeout is not null || clearTimeout) &&
+                !DNSServer.TrySetForward(enabled, timeout, clearTimeout, user.Id.ToString(), out var forwardError))
+            {
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.InternalServerError, forwardError));
+            }
+
+            if (serveLinkLocal is Boolean linkLocal &&
+                !DNSServer.TrySetServeLinkLocal(linkLocal, user.Id.ToString(), out var linkLocalError))
+            {
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.InternalServerError, linkLocalError));
+            }
+
+            return Task.FromResult(JSONResponse(Request, HTTPStatusCode.OK, DNSServer.StatusJSON()));
+
+        }
+
+        /// <summary>
+        /// DNS over TLS (DoT, RFC 7858) and DNS over HTTPS (DoH, RFC 8484)
+        /// settings updated at runtime.
+        /// </summary>
+        private async Task<HTTPResponse> PutTLS(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(DNSServerAccess.NameServer), true, out var user, out var refused))
+                return refused;
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return badRequest;
+
+            if (UnknownKeyOf(json, "dot", "doh") is String unknownKey)
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                 $"\"{unknownKey}\" is no key of /v1/dnsServer/tls: \"dot\", \"doh\".");
+
+            DNSDoTSettings? nextDoT = null;
+            DNSDoHSettings? nextDoH = null;
+
+            if (json["dot"] is JToken dotToken && dotToken.Type != JTokenType.Null)
+            {
+
+                if (dotToken is not JObject dotObj)
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"dot\" is an object: { \"enabled\"?, \"port\"?, \"certificate\"? }.");
+
+                var merged = DNSServer.Settings.DoT.ToJSON();
+
+                foreach (var property in dotObj.Properties())
+                    merged[property.Name] = property.Value;
+
+                if (!DNSServerSettings.TryParseDoT(merged, out var parsedDoT, out var dotError))
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, dotError);
+
+                nextDoT = parsedDoT;
+
+            }
+
+            if (json["doh"] is JToken dohToken && dohToken.Type != JTokenType.Null)
+            {
+
+                if (dohToken is not JObject dohObj)
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"doh\" is an object: { \"enabled\"?, \"port\"?, \"path\"?, \"http2\"?, \"http1Port\"?, \"certificate\"? }.");
+
+                var merged = DNSServer.Settings.DoH.ToJSON();
+
+                foreach (var property in dohObj.Properties())
+                {
+                    if (property.Name == "http1Port" && property.Value.Type == JTokenType.Null)
+                        merged.Remove("http1Port");
+                    else
+                        merged[property.Name] = property.Value;
+                }
+
+                if (!DNSServerSettings.TryParseDoH(merged, out var parsedDoH, out var dohError))
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, dohError);
+
+                nextDoH = parsedDoH;
+
+            }
+
+            if (nextDoT is null && nextDoH is null)
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, "Nothing to change: \"dot\" or \"doh\".");
+
+            var (changed, error) = await DNSServer.TrySetEncryptedDNSAsync(nextDoT, nextDoH, user.Id.ToString()).ConfigureAwait(false);
+
+            if (!changed)
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, error ?? "Could not update encrypted DNS settings.");
+
+            return JSONResponse(Request, HTTPStatusCode.OK, DNSServer.StatusJSON());
+
+        }
+
+        /// <summary>
+        /// UDP Response Rate Limiting (RRL) and TCP/DoT stream concurrency
+        /// limits updated at runtime.
+        /// </summary>
+        private Task<HTTPResponse> PutRateLimit(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(DNSServerAccess.NameServer), true, out var user, out var refused))
+                return Task.FromResult(refused);
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return Task.FromResult(badRequest);
+
+            if (UnknownKeyOf(json, "enabled", "responsesPerSecond", "windowSeconds", "slip", "ipv4PrefixLength", "ipv6PrefixLength", "maxTCPConnections") is String unknownKey)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                                 $"\"{unknownKey}\" is no key of /v1/dnsServer/rateLimit."));
+
+            if (json.Count == 0)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "Nothing to change."));
+
+            var merged = DNSServer.Settings.RateLimit.ToJSON();
+
+            foreach (var property in json.Properties())
+                merged[property.Name] = property.Value;
+
+            if (!DNSServerSettings.TryParseRateLimit(merged, out var parsed, out var parseError))
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, parseError));
+
+            if (!DNSServer.TrySetRateLimit(parsed, user.Id.ToString(), out var saveError))
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.InternalServerError, saveError));
+
+            return Task.FromResult(JSONResponse(Request, HTTPStatusCode.OK, DNSServer.StatusJSON()));
 
         }
 
@@ -401,15 +629,183 @@ namespace cloud.charging.open.DNSServer
 
         }
 
-        #endregion
+        /// <summary>
+        /// Updates the SOA parameters (hostmaster, refresh, retry, expire,
+        /// minimum) and/or NS list of a primary zone at runtime.
+        /// </summary>
+        private Task<HTTPResponse> PutZoneSOA(HTTPRequest Request)
+        {
 
-        #region (static) KeyOf(Type)
+            if (!TryAuthorize(Request, Permission.Edit(DNSServerAccess.NameServer), true, out var user, out var refused))
+                return Task.FromResult(refused);
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return Task.FromResult(badRequest);
+
+            if (UnknownKeyOf(json, "name", "nameServers", "hostmaster", "refresh", "retry", "expire", "minimum") is String unknownKey)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                                 $"\"{unknownKey}\" is no key of /v1/dnsServer/zones/soa: \"name\", \"nameServers\", \"hostmaster\", \"refresh\", \"retry\", \"expire\", \"minimum\"."));
+
+            if (!TryText(json, "name", true, true, out var name, out var problem))
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, problem));
+
+            List<String>? nameServers = null;
+
+            if (json["nameServers"] is JToken nsToken && nsToken.Type != JTokenType.Null)
+            {
+
+                if (nsToken is not JArray nsArray || nsArray.Any(entry => entry.Type != JTokenType.String))
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"nameServers\" is a list of domain names."));
+
+                nameServers = [ .. nsArray.Select(entry => entry.Value<String>()!) ];
+
+            }
+
+            String? hostmaster = null;
+
+            if (json["hostmaster"] is JToken hmToken && hmToken.Type != JTokenType.Null)
+            {
+                if (hmToken.Type != JTokenType.String)
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"hostmaster\" is an e-mail address."));
+                hostmaster = hmToken.Value<String>();
+            }
+
+            var timers = new Dictionary<String, String?>(StringComparer.Ordinal);
+
+            foreach (var timerKey in new[] { "refresh", "retry", "expire", "minimum" })
+            {
+
+                timers[timerKey] = null;
+
+                if (json[timerKey] is not JToken timerToken || timerToken.Type == JTokenType.Null)
+                    continue;
+
+                if (timerToken.Type is not (JTokenType.Integer or JTokenType.String))
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, $"\"{timerKey}\" is a number of seconds, or a duration with s, m, h or d."));
+
+                timers[timerKey] = timerToken.ToString();
+
+            }
+
+            if (nameServers is null && hostmaster is null && timers.Values.All(v => v is null))
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                                 "Nothing to change: \"nameServers\", \"hostmaster\", \"refresh\", \"retry\", \"expire\" or \"minimum\"."));
+
+            return Task.FromResult(Answer(Request,
+                                          DNSServer.SetZoneSOA(name!,
+                                                               nameServers,
+                                                               hostmaster,
+                                                               timers["refresh"],
+                                                               timers["retry"],
+                                                               timers["expire"],
+                                                               timers["minimum"],
+                                                               user.Id.ToString()),
+                                          Zones: true));
+
+        }
 
         /// <summary>
-        /// The key of the JSON object that carries what a record of the given
-        /// type is removed by - and, but for MX and SRV, all it answers with:
-        /// "address" for A and AAAA, "text" for TXT, "exchange" for MX, and
-        /// "target" for CNAME, SRV and PTR.
+        /// Updates the primary server addresses and/or TSIG key of a secondary
+        /// zone at runtime.
+        /// </summary>
+        private Task<HTTPResponse> PutPrimaries(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(DNSServerAccess.NameServer), true, out var user, out var refused))
+                return Task.FromResult(refused);
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return Task.FromResult(badRequest);
+
+            if (UnknownKeyOf(json, "name", "primaries", "primaryKey") is String unknownKey)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                                 $"\"{unknownKey}\" is no key of /v1/dnsServer/zones/primaries: \"name\", \"primaries\", \"primaryKey\"."));
+
+            if (!TryText(json, "name", true, true, out var name, out var problem))
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, problem));
+
+            List<String>? primaries = null;
+
+            if (json["primaries"] is JToken primariesToken && primariesToken.Type != JTokenType.Null)
+            {
+
+                if (primariesToken is not JArray primariesArray || primariesArray.Any(entry => entry.Type != JTokenType.String))
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"primaries\" is a list of primary server addresses."));
+
+                primaries = [ .. primariesArray.Select(entry => entry.Value<String>()!) ];
+
+            }
+
+            var     updatePrimaryKey = json.ContainsKey("primaryKey");
+            String? primaryKey       = null;
+
+            if (updatePrimaryKey && json["primaryKey"] is JToken keyToken && keyToken.Type != JTokenType.Null)
+            {
+                if (keyToken.Type != JTokenType.String)
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"primaryKey\" is the name of a TSIG key, or null for none."));
+                primaryKey = keyToken.Value<String>();
+            }
+
+            if (primaries is null && !updatePrimaryKey)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "Nothing to change: \"primaries\" or \"primaryKey\"."));
+
+            return Task.FromResult(Answer(Request,
+                                          DNSServer.SetZonePrimaries(name!, primaries, primaryKey, updatePrimaryKey, user.Id.ToString()),
+                                          Zones: true));
+
+        }
+
+        /// <summary>
+        /// Immediately checks and transfers a secondary zone from its primary.
+        /// </summary>
+        private async Task<HTTPResponse> PostRefresh(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(DNSServerAccess.NameServer), true, out _, out var refused))
+                return refused;
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return badRequest;
+
+            if (UnknownKeyOf(json, "name", "force") is String unknownKey)
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                 $"\"{unknownKey}\" is no key of /v1/dnsServer/zones/refresh: \"name\", \"force\".");
+
+            if (!TryText(json, "name", true, true, out var name, out var problem))
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, problem);
+
+            var force = false;
+
+            if (json["force"] is JToken forceToken && forceToken.Type != JTokenType.Null)
+            {
+                if (forceToken.Type != JTokenType.Boolean)
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"force\" is true or false.");
+                force = forceToken.Value<Boolean>();
+            }
+
+            var (succeeded, status, message) = await DNSServer.Synchronizer.RefreshNowAsync(name!, force).ConfigureAwait(false);
+
+            if (!succeeded)
+                return ErrorJSON(Request,
+                                 status is null ? HTTPStatusCode.BadRequest : HTTPStatusCode.BadGateway,
+                                 message);
+
+            return JSONResponse(Request,
+                                HTTPStatusCode.OK,
+                                new JObject(
+                                    new JProperty("said",   message),
+                                    new JProperty("zones",  DNSServer.ZonesJSON())
+                                ));
+
+        }
+
+        #endregion
+
+        #region (static) KeyOf(Type) / NumbersOf(Type)
+
+        /// <summary>
+        /// The key of the JSON object that carries the main distinguishing value
+        /// of a record of the given type.
         /// </summary>
         public static String KeyOf(DNSResourceRecordTypes Type)
 
@@ -419,20 +815,40 @@ namespace cloud.charging.open.DNSServer
                    DNSResourceRecordTypes.MX     => "exchange",
                    DNSResourceRecordTypes.SRV    => "target",
                    DNSResourceRecordTypes.PTR    => "target",
+                   DNSResourceRecordTypes.CAA    => "value",
+                   DNSResourceRecordTypes.TLSA   => "certificateData",
+                   DNSResourceRecordTypes.SSHFP  => "fingerprint",
+                   DNSResourceRecordTypes.SVCB   => "target",
+                   DNSResourceRecordTypes.HTTPS  => "target",
                    _                             => "address"
                };
 
         /// <summary>
-        /// The numbers a record of the given type carries before its name, in
-        /// the order a zone file writes them: "preference" of an MX record;
-        /// "priority", "weight" and "port" of an SRV record.
+        /// The 16-bit unsigned integer fields a record of the given type carries
+        /// before its main value, in the order a zone file writes them.
         /// </summary>
         public static IReadOnlyList<String> NumbersOf(DNSResourceRecordTypes Type)
 
             => Type switch {
-                   DNSResourceRecordTypes.MX   => [ "preference" ],
-                   DNSResourceRecordTypes.SRV  => [ "priority", "weight", "port" ],
-                   _                           => []
+                   DNSResourceRecordTypes.MX     => [ "preference" ],
+                   DNSResourceRecordTypes.SRV    => [ "priority", "weight", "port" ],
+                   DNSResourceRecordTypes.SVCB   => [ "priority" ],
+                   DNSResourceRecordTypes.HTTPS  => [ "priority" ],
+                   _                             => []
+               };
+
+        /// <summary>
+        /// The leading fields of a record that may be written either as a small
+        /// integer or as a standard mnemonic (e.g. TLSA usage "3" or "dane-ee",
+        /// SSHFP algorithm "4" or "ed25519", CAA flags + tag).
+        /// </summary>
+        private static IReadOnlyList<String> TokensBeforeKeyOf(DNSResourceRecordTypes Type)
+
+            => Type switch {
+                   DNSResourceRecordTypes.CAA    => [ "flags", "tag" ],
+                   DNSResourceRecordTypes.TLSA   => [ "usage", "selector", "matchingType" ],
+                   DNSResourceRecordTypes.SSHFP  => [ "algorithm", "fingerprintType" ],
+                   _                             => []
                };
 
         #endregion
@@ -452,29 +868,11 @@ namespace cloud.charging.open.DNSServer
             if (!TryParseJSONObject(Request, out var json, out var badRequest))
                 return Task.FromResult(badRequest);
 
-            if (!TryText(json, "name",        true, true,                                 out var name, out var problem) ||
-                !TryText(json, KeyOf(Type),   true, Type != DNSResourceRecordTypes.TXT,   out var data, out problem))
+            if (!TryText(json, "name", true, true, out var name, out var problem))
                 return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, problem));
 
-            // An MX or SRV record as a zone file writes it: the numbers, then the name.
-            var numbers = new List<String>();
-
-            foreach (var key in NumbersOf(Type))
-            {
-
-                if (json[key] is not JToken number || number.Type == JTokenType.Null)
-                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, $"\"{key}\" is missing."));
-
-                if (number.Type is not (JTokenType.Integer or JTokenType.String) ||
-                    !UInt16.TryParse(number.ToString(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _))
-                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, $"\"{key}\" is a number from 0 to 65535."));
-
-                numbers.Add(number.ToString());
-
-            }
-
-            if (numbers.Count > 0)
-                data = String.Join(" ", [ .. numbers, data! ]);
+            if (!TryComposeRecordData(Type, json, ForRemove: false, out var data, out problem))
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, problem));
 
             // A number of seconds, or the text the command line takes: "1h".
             String? ttl = null;
@@ -511,11 +909,178 @@ namespace cloud.charging.open.DNSServer
             if (!TryParseJSONObject(Request, out var json, out var badRequest))
                 return Task.FromResult(badRequest);
 
-            if (!TryText(json, "name",       true,  true,                                out var name, out var problem) ||
-                !TryText(json, KeyOf(Type),  false, Type != DNSResourceRecordTypes.TXT,  out var data, out problem))
+            if (!TryText(json, "name", true, true, out var name, out var problem))
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, problem));
+
+            if (!TryComposeRecordData(Type, json, ForRemove: true, out var data, out problem))
                 return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, problem));
 
             return Task.FromResult(Answer(Request, DNSServer.Remove(Type, name!, data, user.Id.ToString())));
+
+        }
+
+        private static Boolean TryComposeRecordData(DNSResourceRecordTypes            Type,
+                                                    JObject                           JSON,
+                                                    Boolean                           ForRemove,
+                                                    out String?                       Data,
+                                                    [NotNullWhen(false)] out String?  Problem)
+        {
+
+            Data     = null;
+            Problem  = null;
+
+            // On REMOVE (or ADD with raw zone-file RDATA), "data" carries the
+            // exact presentation RDATA of one row, e.g. "0 5 443 csms.example.org.".
+            if (JSON["data"] is JToken rawDataToken && rawDataToken.Type != JTokenType.Null)
+            {
+
+                if (rawDataToken.Type != JTokenType.String || String.IsNullOrWhiteSpace(rawDataToken.Value<String>()))
+                {
+                    Problem = "\"data\" is text, and not empty.";
+                    return false;
+                }
+
+                Data = Type == DNSResourceRecordTypes.TXT
+                           ? rawDataToken.Value<String>()!
+                           : rawDataToken.Value<String>()!.Trim();
+                return true;
+
+            }
+
+            var valueKey = KeyOf(Type);
+            String? mainValue;
+
+            if (Type == DNSResourceRecordTypes.CAA)
+            {
+                // RFC 8659 allows an empty CAA value (e.g. ""), so allow empty string on CAA "value".
+                if (JSON[valueKey] is not JToken caaValueToken || caaValueToken.Type == JTokenType.Null)
+                {
+                    if (ForRemove)
+                        return true;
+                    Problem = $"\"{valueKey}\" is missing.";
+                    return false;
+                }
+
+                if (caaValueToken.Type != JTokenType.String)
+                {
+                    Problem = $"\"{valueKey}\" is text.";
+                    return false;
+                }
+
+                mainValue = caaValueToken.Value<String>()!;
+            }
+            else
+            {
+                if (!TryText(JSON, valueKey, Required: !ForRemove, Trim: Type != DNSResourceRecordTypes.TXT, out mainValue, out Problem))
+                    return false;
+
+                if (ForRemove && mainValue is null)
+                    return true;
+            }
+
+            // 16-bit numeric fields (MX preference, SRV priority/weight/port, SVCB/HTTPS priority).
+            var numberKeys   = NumbersOf(Type);
+            var numbers      = new List<String>();
+            var anyNumberSet = numberKeys.Any(key => JSON[key] is JToken t && t.Type != JTokenType.Null);
+
+            if (!ForRemove || anyNumberSet)
+            {
+                foreach (var key in numberKeys)
+                {
+
+                    if (JSON[key] is not JToken number || number.Type == JTokenType.Null)
+                    {
+                        Problem = $"\"{key}\" is missing.";
+                        return false;
+                    }
+
+                    if (number.Type is not (JTokenType.Integer or JTokenType.String) ||
+                        !UInt16.TryParse(number.ToString(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _))
+                    {
+                        Problem = $"\"{key}\" is a number from 0 to 65535.";
+                        return false;
+                    }
+
+                    numbers.Add(number.ToString());
+
+                }
+            }
+
+            // Leading integer-or-mnemonic fields (CAA flags + tag, TLSA usage/selector/matchingType, SSHFP algorithm/fingerprintType).
+            var tokenKeys   = TokensBeforeKeyOf(Type);
+            var leadTokens  = new List<String>();
+            var anyTokenSet = tokenKeys.Any(key => JSON[key] is JToken t && t.Type != JTokenType.Null);
+
+            if (!ForRemove || anyTokenSet)
+            {
+                foreach (var key in tokenKeys)
+                {
+
+                    if (JSON[key] is not JToken token || token.Type == JTokenType.Null)
+                    {
+                        Problem = $"\"{key}\" is missing.";
+                        return false;
+                    }
+
+                    if (token.Type is not (JTokenType.Integer or JTokenType.String) ||
+                        String.IsNullOrWhiteSpace(token.ToString()))
+                    {
+                        Problem = $"\"{key}\" is missing or invalid.";
+                        return false;
+                    }
+
+                    leadTokens.Add(token.ToString().Trim());
+
+                }
+            }
+
+            if (Type == DNSResourceRecordTypes.CAA)
+            {
+                Data = leadTokens.Count == 2
+                           ? $"{leadTokens[0]} {leadTokens[1]} \"{mainValue}\""
+                           : $"\"{mainValue}\"";
+                return true;
+            }
+
+            if (leadTokens.Count > 0)
+            {
+                Data = String.Join(" ", [ .. leadTokens, mainValue! ]);
+                return true;
+            }
+
+            if (Type is DNSResourceRecordTypes.SVCB or DNSResourceRecordTypes.HTTPS)
+            {
+
+                String? svcParams = null;
+
+                if (JSON["params"] is JToken paramsToken && paramsToken.Type != JTokenType.Null)
+                {
+                    if (paramsToken.Type == JTokenType.String)
+                        svcParams = paramsToken.Value<String>()?.Trim();
+                    else if (paramsToken is JArray paramsArray && paramsArray.All(item => item.Type == JTokenType.String))
+                        svcParams = String.Join(" ", paramsArray.Select(item => item.Value<String>()!.Trim()).Where(item => item.Length > 0));
+                    else
+                    {
+                        Problem = "\"params\" is a text of SvcParams (e.g. 'alpn=\"h2,h3\" port=8443') or a list of them.";
+                        return false;
+                    }
+                }
+
+                if (numbers.Count > 0)
+                {
+                    Data = String.IsNullOrWhiteSpace(svcParams)
+                               ? $"{numbers[0]} {mainValue}"
+                               : $"{numbers[0]} {mainValue} {svcParams}";
+                    return true;
+                }
+
+            }
+
+            Data = numbers.Count > 0
+                       ? String.Join(" ", [ .. numbers, mainValue! ])
+                       : mainValue;
+
+            return true;
 
         }
 
@@ -590,6 +1155,18 @@ namespace cloud.charging.open.DNSServer
                        : token.Value<String>()!;
 
             return true;
+
+        }
+
+        private static String? UnknownKeyOf(JObject          JSON,
+                                            params String[]  Allowed)
+        {
+
+            foreach (var property in JSON.Properties())
+                if (!Allowed.Contains(property.Name, StringComparer.Ordinal))
+                    return property.Name;
+
+            return null;
 
         }
 

@@ -22,6 +22,7 @@ using IPEndPoint = System.Net.IPEndPoint;
 using System.Net.Sockets;
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using System.Security.Cryptography.X509Certificates;
 
 using Newtonsoft.Json.Linq;
 
@@ -29,6 +30,7 @@ using org.GraphDefined.Vanaheimr.Illias;
 using org.GraphDefined.Vanaheimr.Hermod;
 using org.GraphDefined.Vanaheimr.Hermod.DNS;
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+using org.GraphDefined.Vanaheimr.Hermod.TCP;
 using org.GraphDefined.Vanaheimr.Norn.NTS;
 
 using cloud.charging.open.protocols.WWCP.Node;
@@ -115,11 +117,39 @@ namespace cloud.charging.open.DNSServer
                                                                   );
 
         /// <summary>
+        /// The listener names of DNS over TLS and DNS over HTTPS in the node's
+        /// certificate store.
+        /// </summary>
+        public const                String    DoTListener       = "dot";
+        public const                String    DoHListener       = "doh";
+
+        /// <summary>
         /// The kinds of certificate the node's store keeps: the four of TLS -
         /// the roots and certificates the name and time servers this node asks
-        /// itself are held to.
+        /// itself are held to - and the TLS server identities presented on the
+        /// web interface, DNS over TLS and DNS over HTTPS.
         /// </summary>
-        public static readonly      IReadOnlyList<CertificateKind>  CertificateKinds  = [ .. CertificateKindExtensions.TLS ];
+        public static readonly      IReadOnlyList<CertificateKind>  CertificateKinds         = [
+                                                                                                   .. CertificateKindExtensions.TLS,
+                                                                                                   CertificateKind.TLSServerIdentity
+                                                                                               ];
+
+        /// <summary>
+        /// The kinds of certificate this node can create signing requests for.
+        /// </summary>
+        public static readonly      IReadOnlyList<CertificateKind>  CertificateRequestKinds  = [
+                                                                                                   CertificateKind.TLSIdentity,
+                                                                                                   CertificateKind.TLSServerIdentity
+                                                                                               ];
+
+        /// <summary>
+        /// The server listeners TLS server identities may be assigned to.
+        /// </summary>
+        public static readonly      IReadOnlyList<String>           CertificateListeners     = [
+                                                                                                   DoTListener,
+                                                                                                   DoHListener,
+                                                                                                   WebServerCertificate.Listener
+                                                                                               ];
 
         /// <summary>
         /// The port DNS over UDP listens on, as a start that cannot have it says.
@@ -132,17 +162,31 @@ namespace cloud.charging.open.DNSServer
         public static readonly      NodePort  DNSTCPPort        = new ("DNS over TCP");
 
         /// <summary>
+        /// The port DNS over TLS listens on, as a start that cannot have it says.
+        /// </summary>
+        public static readonly      NodePort  DNSDOTPort        = new ("DNS over TLS");
+
+        /// <summary>
+        /// The port DNS over HTTPS listens on, as a start that cannot have it says.
+        /// </summary>
+        public static readonly      NodePort  DNSDOHPort        = new ("DNS over HTTPS");
+
+        /// <summary>
         /// The manifest resource prefix of the embedded web interface (see the
         /// EmbedFrontend target of DNSServer.csproj).
         /// </summary>
         public const                String    HTTPRoot          = "cloud.charging.open.DNSServer.HTTPRoot.";
 
-        private Int64 requestsReceived;
-        private Int64 responsesSent;
+        private readonly Lock                                               settingsGate        = new ();
+        private readonly SemaphoreSlim                                      serverLifecycleGate = new (1, 1);
+        private readonly ConcurrentDictionary<String, DNSClientActivity>    sshActivity         = new (StringComparer.Ordinal);
 
-        private Boolean dnsOverSSHServed;
-
-        private readonly ConcurrentDictionary<String, DNSClientActivity> sshActivity = new (StringComparer.Ordinal);
+        private Int64                    requestsReceived;
+        private Int64                    responsesSent;
+        private Boolean                  dnsOverSSHServed;
+        private volatile IDNSRequestHandler  queryHandler;
+        private EncryptedDNSCertificate  dotCertificate;
+        private EncryptedDNSCertificate  dohCertificate;
 
         #endregion
 
@@ -187,7 +231,14 @@ namespace cloud.charging.open.DNSServer
         /// <summary>
         /// Hermod's DNS server, which answers.
         /// </summary>
-        public HermodDNSServer    Server       { get; }
+        public HermodDNSServer    Server       { get; private set; }
+
+        /// <summary>
+        /// Whether unicast queries for link-local names (.local.) are answered
+        /// from the server's zones and records (RFC 6762 §22.1).
+        /// </summary>
+        public Boolean            ServeLinkLocal
+            => Settings.ServeLinkLocal;
 
         /// <summary>
         /// The zone transfers - AXFR and IXFR - to the secondaries of the zones.
@@ -198,6 +249,23 @@ namespace cloud.charging.open.DNSServer
         /// What tells the secondaries of a zone of its new serial (NOTIFY).
         /// </summary>
         public ZoneNotifier       Notifier     { get; }
+
+        /// <summary>
+        /// Pulls secondary zones from their configured primaries (SOA refresh,
+        /// single- or multi-message AXFR, and incoming NOTIFY handling).
+        /// </summary>
+        public ZoneSynchronizer   Synchronizer { get; }
+
+        /// <summary>
+        /// Per-prefix UDP Response Rate Limiter (RRL).
+        /// </summary>
+        public DNSRateLimiter     RateLimiter  { get; }
+
+        /// <summary>
+        /// Detailed lock-free DNS server metrics by transport, query type,
+        /// response code, answering mode and rate limiting.
+        /// </summary>
+        public DNSMetrics         Metrics      { get; }
 
         /// <summary>
         /// The machines that may ask over SSH.
@@ -229,6 +297,27 @@ namespace cloud.charging.open.DNSServer
         /// </summary>
         public IPSocket?          TCPSocket
             => Server.ActiveTCPUnicastSocket;
+
+        /// <summary>
+        /// Where DNS over TLS (DoT) listens now, or null while it does not.
+        /// </summary>
+        public IPSocket?          TLSSocket
+            => Server.ActiveTLSUnicastSocket;
+
+        /// <summary>
+        /// Where DNS over HTTPS (DoH) listens now, or null while it does not.
+        /// </summary>
+        public IPSocket?          DoHSocket
+            => Server.ActiveHTTP2UnicastSocket ?? Server.ActiveHTTPSUnicastSocket;
+
+        /// <summary>
+        /// Where an additional HTTP/1.1-only DoH listener listens beside the
+        /// HTTP/2 listener, or null when none is active.
+        /// </summary>
+        public IPSocket?          DoHHTTP1Socket
+            => Server.ActiveHTTP2UnicastSocket is not null
+                   ? Server.ActiveHTTPSUnicastSocket
+                   : null;
 
         /// <summary>
         /// Whether DNS is answered now.
@@ -313,9 +402,11 @@ namespace cloud.charging.open.DNSServer
                    DNSClient:             DNSClient,
                    NTSClient:             NTSClient,
                    Frontend:              Frontend ?? new EmbeddedContentSource(HTTPRoot, typeof(DNSServerNode).Assembly),
-                   CertificatesPath:      CertificatesPath,
-                   CertificateKinds:      CertificateKinds,
-                   Log:                   Log,
+                   CertificatesPath:         CertificatesPath,
+                   CertificateKinds:         CertificateKinds,
+                   CertificateListeners:     CertificateListeners,
+                   CertificateRequestKinds:  CertificateRequestKinds,
+                   Log:                      Log,
                    LogToConsole:          LogToConsole,
                    ConsoleLogLevel:       ConsoleLogLevel,
                    LogPath:               LogPath,
@@ -370,7 +461,9 @@ namespace cloud.charging.open.DNSServer
                 throw new InvalidOperationException($"'{this.ConfigFile.Path}': \"records\" of the \"{DNSServerSettings.SectionName}\" section: {recordsError} " +
                                                     $"Repair or remove the record and start again.");
 
-            this.Records = new ResourceRecords(Settings.DefaultTTL, WriteRecords);
+            this.Records = new ResourceRecords(Settings.DefaultTTL, WriteRecords) {
+                               ForwardUnheldNames = Settings.Forward.Enabled
+                           };
 
             if (!this.Records.TryLoad(records, Settings.Zones, out var zonesError))
                 throw new InvalidOperationException($"'{this.ConfigFile.Path}': \"zones\" of the \"{DNSServerSettings.SectionName}\" section: {zonesError}");
@@ -381,57 +474,69 @@ namespace cloud.charging.open.DNSServer
                                : "."),
                           "dnsserver");
 
+            if (!Settings.ServeLinkLocal &&
+                (records.Any(record => SpecialUseNames.IsLinkLocal(record.DomainName)) ||
+                 Settings.Zones.Any(zone => SpecialUseNames.IsLinkLocal(DNSServiceName.Parse(zone.Name.FullName)))))
+            {
+                this.Log.Warning("The records or zones hold link-local names (.local. or link-local reverse domains), which unicast queries answer " +
+                                 "with NXDOMAIN (RFC 6762 §22.1) while \"serveLinkLocal\" (--serve-link-local, or 'dnsServer linkLocal on') is off.",
+                                 "dnsserver");
+            }
+
             #endregion
 
             #region The name server
 
-            // Zone transfers first, every other question to the zones and records.
-            this.Transfers  = new ZoneTransfers(Records, new AuthoritativeDNSRequestHandler(Records));
-            this.Transfers.OnNotice += (level, message) => this.Log.Log(level, message, "dnsserver", "transfer");
+            ValidateEncryptedDNSPorts(Settings);
 
-            this.Notifier   = new ZoneNotifier(Settings.DefaultTTL);
-            this.Notifier.OnNotice  += (level, message) => this.Log.Log(level, message, "dnsserver", "notify");
+            this.dotCertificate  = MakeCertificate(Settings.DoT.EffectiveCertificate, DoTListener, "DNS over TLS");
+            this.dohCertificate  = MakeCertificate(Settings.DoH.EffectiveCertificate, DoHListener, "DNS over HTTPS");
+
+            this.Metrics         = new DNSMetrics();
+
+            this.queryHandler    = BuildQueryHandler(Settings);
+
+            // Rate limiter -> zone transfers & incoming NOTIFY -> authoritative
+            // zones/records (and upstream when forwarding is switched on).
+            this.Transfers       = new ZoneTransfers(Records, new SwitchableDNSRequestHandler(() => queryHandler));
+            this.Transfers.OnNotice         += (level, message) => this.Log.Log(level, message, "dnsserver", "transfer");
+            this.Transfers.OnTransferServed += () => this.Metrics.RecordTransferServed();
+            this.Transfers.OnNotifyReceived += () => this.Metrics.RecordNotifyReceived();
+
+            this.RateLimiter     = new DNSRateLimiter(Transfers, () => Settings.RateLimit);
+            this.RateLimiter.OnThrottled    += slipped => this.Metrics.RecordRateLimited(slipped);
+
+            this.Notifier        = new ZoneNotifier(Settings.DefaultTTL);
+            this.Notifier.OnNotice          += (level, message) => this.Log.Log(level, message, "dnsserver", "notify");
+
+            this.Synchronizer    = new ZoneSynchronizer(Records, () => Settings.TSIGKeys);
+            this.Synchronizer.OnNotice      += (level, message) => this.Log.Log(level, message, "dnsserver", "secondary");
+
+            this.Transfers.OnSecondaryNotified += (zone, sender, hintedSerial) => {
+                if (IsServing)
+                    this.Synchronizer.NotifyReceived(zone, sender, hintedSerial);
+            };
 
             this.Records.OnCommitted += (before, after) => {
                 if (IsServing)
+                {
                     Notifier.Changed(before, after);
+                    Synchronizer.ZonesChanged(before, after);
+                }
             };
 
-            this.Server = new HermodDNSServer(
-                              Transfers,
-                              new DNSServerOptions {
-                                  // With sockets from systemd, only on those: a port
-                                  // of its own beside them would be a second server
-                                  // nobody set up, on a port below 1024 it may not have.
-                                  EnableUDPUnicast            = Settings.UDP && (!SocketsInherited || InheritedUDPSockets.Count > 0),
-                                  EnableTCPUnicast            = Settings.TCP && (!SocketsInherited || InheritedTCPSockets.Count > 0),
-                                  EnableUDPMulticast          = false,
-                                  UDPUnicastSocket            = new IPSocket(Settings.Listen, Settings.Port),
-                                  TCPUnicastSocket            = new IPSocket(Settings.Listen, Settings.Port),
-                                  InheritedUDPUnicastSockets  = InheritedUDPSockets,
-                                  InheritedTCPUnicastSockets  = InheritedTCPSockets,
-                                  // Requests signed with them are verified, and their answers signed (RFC 8945).
-                                  TSIGKeys                    = Settings.TSIGKeys
-                              }
-                          );
+            this.Server          = CreateServer(Settings, dotCertificate, dohCertificate);
 
-            this.Server.OnDNSRequestReceived += (timestamp, server, serverType, request, cancellationToken) => {
+            this.ListenerCertificates.OnShownChanged += (listener, _, _) => {
 
-                Interlocked.Increment(ref requestsReceived);
+                var name = listener.ToString();
 
-                // Over SSH the server knows the client by its login.
-                if (serverType == HermodDNSServer.SSHServerType && request.ClientIdentity is String login)
-                    sshActivity.AddOrUpdate(login,
-                                            _         => DNSClientActivity.None.With(timestamp, request),
-                                            (_, seen) => seen.With(timestamp, request));
+                if ((name == DoTListener && Settings.DoT.Enabled && dotCertificate.Source.IsStore) ||
+                    (name == DoHListener && Settings.DoH.Enabled && dohCertificate.Source.IsStore))
+                {
+                    _ = ReloadServerOnCertificateChangeAsync();
+                }
 
-                return Task.CompletedTask;
-
-            };
-
-            this.Server.OnDNSResponseSent    += (timestamp, server, serverType, response, cancellationToken) => {
-                Interlocked.Increment(ref responsesSent);
-                return Task.CompletedTask;
             };
 
             #endregion
@@ -495,7 +600,7 @@ namespace cloud.charging.open.DNSServer
             AddSSHSubsystem(new SSHSubsystem(
                                 HermodDNSServer.SSHSubsystemName,
                                 DNSOverSSHLabel,
-                                Server.ServeSSHSubsystemAsync,
+                                (context, cancellationToken) => Server.ServeSSHSubsystemAsync(context, cancellationToken),
                                 Permission.Run(DNSServerAccess.Query)
                             ));
 
@@ -517,30 +622,129 @@ namespace cloud.charging.open.DNSServer
 
         #endregion
 
-        #region TrySetSSHClients(Clients, out Error)
+        #region TrySetSSHClients(Clients, out Error, By = null) / TryUpdateSSHClients(...)
 
         /// <summary>
         /// The machines that may ask over SSH from now on - kept in the "ssh"
         /// of the "dnsServer" section.
         /// </summary>
         public Boolean TrySetSSHClients(IEnumerable<DNSClientEntry>       Clients,
-                                        [NotNullWhen(false)] out String?  Error)
+                                        [NotNullWhen(false)] out String?  Error,
+                                        String?                           By = null)
         {
 
             var clients = Clients.ToArray();
 
-            var updated = Settings with { SSHClients = clients };
+            lock (settingsGate)
+            {
 
-            if (!ConfigFile.TryMergeSection(DNSServerSettings.SectionName,
-                                            new JObject(new JProperty("ssh", updated.SSHToJSON())),
-                                            out Error))
-                return false;
+                var updated = Settings with { SSHClients = clients };
 
-            Settings = updated;
-            SSHClients.Set(clients);
+                if (!ConfigFile.TryMergeSection(DNSServerSettings.SectionName,
+                                                new JObject(new JProperty("ssh", updated.SSHToJSON())),
+                                                out Error))
+                    return false;
+
+                Settings = updated;
+                SSHClients.Set(clients);
+
+            }
 
             // Whoever is no longer let in is ended now rather than at the next check.
             RecheckSSHSessions();
+
+            if (!String.IsNullOrWhiteSpace(By))
+                Log.Notice($"'{By}' set the DNS clients that may ask over SSH: {(clients.Length == 0 ? "none" : String.Join(", ", clients.Select(client => client.Name)))}.",
+                           "dnsserver", "ssh", "auth");
+
+            return true;
+
+        }
+
+        /// <summary>
+        /// Atomically reads, validates and updates the DNS SSH clients list
+        /// under the settings lock so concurrent CLI and HTTP edits do not
+        /// overwrite one another.
+        /// </summary>
+        public Boolean TryUpdateSSHClients(Func<List<DNSClientEntry>, (Boolean Changed, String Message)>  Mutate,
+                                           String?                                                        By,
+                                           out String                                                     Message)
+        {
+
+            Boolean changed;
+            String  said;
+
+            lock (settingsGate)
+            {
+
+                var clients = Settings.SSHClients.ToList();
+                (changed, said) = Mutate(clients);
+
+                if (!changed)
+                {
+                    Message = said;
+                    return false;
+                }
+
+                var updated = Settings with { SSHClients = clients };
+
+                if (!ConfigFile.TryMergeSection(DNSServerSettings.SectionName,
+                                                new JObject(new JProperty("ssh", updated.SSHToJSON())),
+                                                out var notSaved))
+                {
+                    Message = $"Not saved: {notSaved}";
+                    return false;
+                }
+
+                Settings = updated;
+                SSHClients.Set(clients);
+
+            }
+
+            RecheckSSHSessions();
+
+            Log.Notice(String.IsNullOrWhiteSpace(By) ? said : $"{said} ({By})",
+                       "dnsserver", "ssh", "auth");
+
+            Message = said;
+            return true;
+
+        }
+
+        #endregion
+
+        #region TrySetSSHEnabled(Enabled, out Error, By = null)
+
+        /// <summary>
+        /// Answer DNS over SSH from now on, or not - kept in the "ssh" of the
+        /// "dnsServer" section.
+        /// </summary>
+        public Boolean TrySetSSHEnabled(Boolean                           Enabled,
+                                        [NotNullWhen(false)] out String?  Error,
+                                        String?                           By = null)
+        {
+
+            lock (settingsGate)
+            {
+
+                var updated = Settings with { SSHEnabled = Enabled };
+
+                if (!ConfigFile.TryMergeSection(DNSServerSettings.SectionName,
+                                                new JObject(new JProperty("ssh", updated.SSHToJSON())),
+                                                out Error))
+                    return false;
+
+                Settings = updated;
+
+                if (Enabled)
+                    ServeDNSOverSSH();
+                else
+                    StopServingDNSOverSSH();
+
+            }
+
+            Log.Notice($"DNS over SSH is switched {(Enabled ? "on" : "off")}.{(String.IsNullOrWhiteSpace(By) ? "" : $" ({By})")}",
+                       "dnsserver", "ssh");
 
             return true;
 
@@ -548,33 +752,524 @@ namespace cloud.charging.open.DNSServer
 
         #endregion
 
-        #region TrySetSSHEnabled(Enabled, out Error)
+        #region TrySetForward(...) / TrySetServeLinkLocal(...) / TrySetEncryptedDNSAsync(...)
 
         /// <summary>
-        /// Answer DNS over SSH from now on, or not - kept in the "ssh" of the
-        /// "dnsServer" section.
+        /// Switches upstream DNS forwarding (split-horizon DNS) on or off, or
+        /// changes its upstream query timeout, at runtime and in the
+        /// configuration file.
         /// </summary>
-        public Boolean TrySetSSHEnabled(Boolean                           Enabled,
-                                        [NotNullWhen(false)] out String?  Error)
+        public Boolean TrySetForward(Boolean?                          Enabled,
+                                     TimeSpan?                         Timeout,
+                                     Boolean                           ClearTimeout,
+                                     String?                           By,
+                                     [NotNullWhen(false)] out String?  Error)
         {
 
-            var updated = Settings with { SSHEnabled = Enabled };
+            DNSForwardSettings updatedForward;
 
-            if (!ConfigFile.TryMergeSection(DNSServerSettings.SectionName,
-                                            new JObject(new JProperty("ssh", updated.SSHToJSON())),
-                                            out Error))
-                return false;
+            lock (settingsGate)
+            {
 
-            Settings = updated;
+                updatedForward = new DNSForwardSettings(
+                                     Enabled:  Enabled ?? Settings.Forward.Enabled,
+                                     Timeout:  ClearTimeout
+                                                   ? null
+                                                   : Timeout ?? Settings.Forward.Timeout
+                                 );
 
-            if (Enabled)
-                ServeDNSOverSSH();
-            else
-                StopServingDNSOverSSH();
+                var updated = Settings with { Forward = updatedForward };
 
-            Log.Notice($"DNS over SSH is switched {(Enabled ? "on" : "off")}.", "dnsserver", "ssh");
+                if (!ConfigFile.TryMergeSection(DNSServerSettings.SectionName,
+                                                new JObject(new JProperty("forward", updatedForward.ToJSON())),
+                                                out Error))
+                    return false;
+
+                Settings                    = updated;
+                Records.ForwardUnheldNames  = updatedForward.Enabled;
+                queryHandler                = BuildQueryHandler(updated);
+
+            }
+
+            Log.Notice($"Upstream DNS forwarding is {(updatedForward.Enabled
+                                                         ? $"switched on{(updatedForward.Timeout is TimeSpan t ? $" (timeout {(Int64) t.TotalSeconds} s)" : "")}"
+                                                         : "switched off")}.{(String.IsNullOrWhiteSpace(By) ? "" : $" ({By})")}",
+                       "dnsserver", "forward");
 
             return true;
+
+        }
+
+        /// <summary>
+        /// Switches unicast serving of link-local names (.local., RFC 6762 §22.1)
+        /// on or off at runtime and in the configuration file.
+        /// </summary>
+        public Boolean TrySetServeLinkLocal(Boolean                           Enabled,
+                                            String?                           By,
+                                            [NotNullWhen(false)] out String?  Error)
+        {
+
+            lock (settingsGate)
+            {
+
+                var updated = Settings with { ServeLinkLocal = Enabled };
+
+                if (!ConfigFile.TryMergeSection(DNSServerSettings.SectionName,
+                                                new JObject(new JProperty("serveLinkLocal", Enabled)),
+                                                out Error))
+                    return false;
+
+                Settings      = updated;
+                queryHandler  = BuildQueryHandler(updated);
+
+            }
+
+            Log.Notice($"Unicast serving of link-local names (.local.) is switched {(Enabled ? "on" : "off")}.{(String.IsNullOrWhiteSpace(By) ? "" : $" ({By})")}",
+                       "dnsserver");
+
+            return true;
+
+        }
+
+        /// <summary>
+        /// Updates UDP Response Rate Limiting (RRL) and/or TCP/DoT stream
+        /// concurrency limits at runtime and in the configuration file.
+        /// </summary>
+        public Boolean TrySetRateLimit(DNSRateLimitSettings              NextRateLimit,
+                                       String?                           By,
+                                       [NotNullWhen(false)] out String?  Error)
+        {
+
+            lock (settingsGate)
+            {
+
+                var updated = Settings with { RateLimit = NextRateLimit };
+
+                if (!ConfigFile.TryMergeSection(DNSServerSettings.SectionName,
+                                                new JObject(new JProperty("rateLimit", NextRateLimit.ToJSON())),
+                                                out Error))
+                    return false;
+
+                Settings = updated;
+                Server.Options.MaxConcurrentStreams = NextRateLimit.MaxTCPConnections;
+
+            }
+
+            Log.Notice($"DNS rate limiting is {(NextRateLimit.Enabled
+                                                    ? $"switched on ({NextRateLimit.ResponsesPerSecond}/s per /{NextRateLimit.IPv4PrefixLength} or /{NextRateLimit.IPv6PrefixLength} prefix, slip {NextRateLimit.Slip})"
+                                                    : "switched off")}, max TCP/DoT connections {(NextRateLimit.MaxTCPConnections == 0 ? "unlimited" : NextRateLimit.MaxTCPConnections)}.{(String.IsNullOrWhiteSpace(By) ? "" : $" ({By})")}",
+                       "dnsserver", "ratelimit");
+
+            return true;
+
+        }
+
+        /// <summary>
+        /// Updates DNS over TLS (DoT) and/or DNS over HTTPS (DoH) settings,
+        /// writes them to the configuration file, and restarts the listeners if
+        /// the server is running.
+        /// </summary>
+        public async Task<(Boolean Changed, String? Error)> TrySetEncryptedDNSAsync(DNSDoTSettings?  DoT,
+                                                                                    DNSDoHSettings?  DoH,
+                                                                                    String?          By)
+        {
+
+            await serverLifecycleGate.WaitAsync().ConfigureAwait(false);
+
+            try
+            {
+
+                var previous = Settings;
+                var updated  = previous with {
+                                   DoT = DoT ?? previous.DoT,
+                                   DoH = DoH ?? previous.DoH
+                               };
+
+                try
+                {
+                    ValidateEncryptedDNSPorts(updated);
+                }
+                catch (InvalidOperationException problem)
+                {
+                    return (false, problem.Message);
+                }
+
+                var nextDoTCert = DoT is not null && DoT.EffectiveCertificate != dotCertificate.Source.Beside(ConfigFile.Path)
+                                      ? MakeCertificate(updated.DoT.EffectiveCertificate, DoTListener, "DNS over TLS")
+                                      : dotCertificate;
+
+                var nextDoHCert = DoH is not null && DoH.EffectiveCertificate != dohCertificate.Source.Beside(ConfigFile.Path)
+                                      ? MakeCertificate(updated.DoH.EffectiveCertificate, DoHListener, "DNS over HTTPS")
+                                      : dohCertificate;
+
+                // Probe any newly bound encrypted ports before touching the
+                // configuration file or stopping the running listeners.
+                if (IsServing)
+                {
+                    try
+                    {
+
+                        if (updated.DoT.Enabled &&
+                            nextDoTCert.Current is not null &&
+                            updated.DoT.EffectivePort != IPPort.Zero &&
+                            TLSSocket?.Port != updated.DoT.EffectivePort)
+                        {
+                            foreach (var address in ListenAddresses(updated.Listen))
+                                Probe(address, SocketType.Stream, ProtocolType.Tcp, updated.DoT.EffectivePort, DNSDOTPort);
+                        }
+
+                        if (updated.DoH.Enabled &&
+                            nextDoHCert.Current is not null)
+                        {
+
+                            if (updated.DoH.EffectivePort != IPPort.Zero &&
+                                DoHSocket?.Port != updated.DoH.EffectivePort)
+                            {
+                                foreach (var address in ListenAddresses(updated.Listen))
+                                    Probe(address, SocketType.Stream, ProtocolType.Tcp, updated.DoH.EffectivePort, DNSDOHPort);
+                            }
+
+                            if (updated.DoH.HTTP2 &&
+                                updated.DoH.HTTP1Port is IPPort h1Port &&
+                                h1Port != IPPort.Zero &&
+                                DoHHTTP1Socket?.Port != h1Port)
+                            {
+                                foreach (var address in ListenAddresses(updated.Listen))
+                                    Probe(address, SocketType.Stream, ProtocolType.Tcp, h1Port, DNSDOHPort);
+                            }
+
+                        }
+
+                    }
+                    catch (PortUnavailableException problem)
+                    {
+                        return (false, $"{problem.Whose.Name} port {problem.Port} cannot be bound: {problem.InnerException?.Message ?? problem.Message}");
+                    }
+                }
+
+                lock (settingsGate)
+                {
+
+                    var patch = new JObject();
+
+                    if (DoT is not null)
+                        patch.Add(new JProperty("dot", updated.DoT.ToJSON()));
+
+                    if (DoH is not null)
+                        patch.Add(new JProperty("doh", updated.DoH.ToJSON()));
+
+                    if (patch.Count > 0 &&
+                        !ConfigFile.TryMergeSection(DNSServerSettings.SectionName, patch, out var notSaved))
+                    {
+                        return (false, notSaved);
+                    }
+
+                    Settings       = updated;
+                    dotCertificate = nextDoTCert;
+                    dohCertificate = nextDoHCert;
+
+                }
+
+                var wasRunning = Server.IsRunning;
+
+                if (wasRunning)
+                    await Server.Stop().ConfigureAwait(false);
+
+                Server = CreateServer(Settings, dotCertificate, dohCertificate);
+
+                if (wasRunning)
+                {
+                    await Server.Start().ConfigureAwait(false);
+                    LogEncryptedListeners();
+                }
+
+                if (DoT is not null)
+                    Log.Notice($"DNS over TLS (DoT) is {(updated.DoT.Enabled ? $"switched on (port {TLSSocket?.Port ?? updated.DoT.EffectivePort})" : "switched off")}.{(String.IsNullOrWhiteSpace(By) ? "" : $" ({By})")}",
+                               "dnsserver", "dot", "tls");
+
+                if (DoH is not null)
+                    Log.Notice($"DNS over HTTPS (DoH) is {(updated.DoH.Enabled ? $"switched on (port {DoHSocket?.Port ?? updated.DoH.EffectivePort}, path {updated.DoH.EffectivePath})" : "switched off")}.{(String.IsNullOrWhiteSpace(By) ? "" : $" ({By})")}",
+                               "dnsserver", "doh", "tls");
+
+                return (true, null);
+
+            }
+            finally
+            {
+                serverLifecycleGate.Release();
+            }
+
+        }
+
+        private async Task ReloadServerOnCertificateChangeAsync()
+        {
+
+            await serverLifecycleGate.WaitAsync().ConfigureAwait(false);
+
+            try
+            {
+
+                if (!Server.IsRunning)
+                    return;
+
+                await Server.Stop().ConfigureAwait(false);
+
+                Server = CreateServer(Settings, dotCertificate, dohCertificate);
+
+                await Server.Start().ConfigureAwait(false);
+
+                LogEncryptedListeners();
+
+            }
+            catch (Exception e)
+            {
+                Log.Warning($"Could not reload encrypted DNS listeners after certificate change: {e.Message}", "dnsserver", "tls");
+            }
+            finally
+            {
+                serverLifecycleGate.Release();
+            }
+
+        }
+
+        #endregion
+
+        #region (private) BuildQueryHandler / CreateServer / ValidateEncryptedDNSPorts / MakeCertificate
+
+        private sealed class SwitchableDNSRequestHandler(Func<IDNSRequestHandler> Current) : IDNSRequestHandler
+        {
+
+            public Task<DNSResponse?> ProcessDNSRequest(DNSPacket          Request,
+                                                        CancellationToken  CancellationToken = default)
+
+                => Current().ProcessDNSRequest(Request, CancellationToken);
+
+        }
+
+        private sealed class CountingForwardingHandler(IDNSRequestHandler  Authoritative,
+                                                       IDNSRequestHandler  Forwarding,
+                                                       DNSMetrics          Metrics) : IDNSRequestHandler
+        {
+
+            public async Task<DNSResponse?> ProcessDNSRequest(DNSPacket          Request,
+                                                              CancellationToken  CancellationToken = default)
+            {
+
+                var local = await Authoritative.ProcessDNSRequest(Request, CancellationToken).ConfigureAwait(false);
+
+                if (local is null || local.ResponseCode != DNSResponseCodes.Refused)
+                    return local;
+
+                var forwarded = await Forwarding.ProcessDNSRequest(Request, CancellationToken).ConfigureAwait(false);
+
+                Metrics.RecordForwarded(forwarded is not null && forwarded.ResponseCode != DNSResponseCodes.ServerFailure);
+
+                return forwarded;
+
+            }
+
+        }
+
+        private IDNSRequestHandler BuildQueryHandler(DNSServerSettings CurrentSettings)
+        {
+
+            var authoritative = new AuthoritativeDNSRequestHandler(
+                                    Records,
+                                    RecursionAvailable:   CurrentSettings.Forward.Enabled,
+                                    ServeLinkLocalNames:  CurrentSettings.ServeLinkLocal
+                                );
+
+            return CurrentSettings.Forward.Enabled
+                       ? new CountingForwardingHandler(
+                             authoritative,
+                             new ForwardingDNSRequestHandler(
+                                 () => this.DNSClient,
+                                 null,
+                                 CurrentSettings.Forward.Timeout
+                             ),
+                             Metrics
+                         )
+                       : authoritative;
+
+        }
+
+        private HermodDNSServer CreateServer(DNSServerSettings        CurrentSettings,
+                                             EncryptedDNSCertificate  DoTCertificate,
+                                             EncryptedDNSCertificate  DoHCertificate)
+        {
+
+            var dotCert = CurrentSettings.DoT.Enabled ? DoTCertificate.Current?.Certificate : null;
+            var dohCert = CurrentSettings.DoH.Enabled ? DoHCertificate.Current?.Certificate : null;
+
+            var enableHTTP2 = CurrentSettings.DoH.Enabled && CurrentSettings.DoH.HTTP2 && dohCert is not null;
+            var enableHTTPS = CurrentSettings.DoH.Enabled && (!CurrentSettings.DoH.HTTP2 || CurrentSettings.DoH.HTTP1Port is not null) && dohCert is not null;
+            var httpsPort   = CurrentSettings.DoH.HTTP2 && CurrentSettings.DoH.HTTP1Port is IPPort h1
+                                  ? h1
+                                  : CurrentSettings.DoH.EffectivePort;
+
+            var server = new HermodDNSServer(
+                             RateLimiter,
+                             new DNSServerOptions {
+                                 // With sockets from systemd, only on those: a port
+                                 // of its own beside them would be a second server
+                                 // nobody set up, on a port below 1024 it may not have.
+                                 EnableUDPUnicast            = CurrentSettings.UDP && (!SocketsInherited || InheritedUDPSockets.Count > 0),
+                                 EnableTCPUnicast            = CurrentSettings.TCP && (!SocketsInherited || InheritedTCPSockets.Count > 0),
+                                 EnableUDPMulticast          = false,
+                                 UDPUnicastSocket            = new IPSocket(CurrentSettings.Listen, CurrentSettings.Port),
+                                 TCPUnicastSocket            = new IPSocket(CurrentSettings.Listen, CurrentSettings.Port),
+                                 InheritedUDPUnicastSockets  = InheritedUDPSockets,
+                                 InheritedTCPUnicastSockets  = InheritedTCPSockets,
+                                 MaxConcurrentStreams        = CurrentSettings.RateLimit.MaxTCPConnections,
+
+                                 EnableTLSUnicast            = CurrentSettings.DoT.Enabled && dotCert is not null,
+                                 TLSUnicastSocket            = new IPSocket(CurrentSettings.Listen, CurrentSettings.DoT.EffectivePort),
+                                 TLSServerCertificate        = dotCert,
+
+                                 EnableHTTP2Unicast          = enableHTTP2,
+                                 HTTP2UnicastSocket          = new IPSocket(CurrentSettings.Listen, CurrentSettings.DoH.EffectivePort),
+                                 EnableHTTPSUnicast          = enableHTTPS,
+                                 HTTPSUnicastSocket          = new IPSocket(CurrentSettings.Listen, httpsPort),
+                                 HTTPSPath                   = CurrentSettings.DoH.EffectivePath,
+                                 DoHServerCertificate        = dohCert,
+
+                                 // Requests signed with them are verified, and their answers signed (RFC 8945).
+                                 TSIGKeys                    = CurrentSettings.TSIGKeys
+                             }
+                         );
+
+            server.OnDNSRequestReceived += (timestamp, _, serverType, request, _) => {
+
+                Interlocked.Increment(ref requestsReceived);
+                Metrics.RecordRequest(serverType, request);
+
+                // Over SSH the server knows the client by its login.
+                if (serverType == HermodDNSServer.SSHServerType && request.ClientIdentity is String login)
+                    sshActivity.AddOrUpdate(login,
+                                            _         => DNSClientActivity.None.With(timestamp, request),
+                                            (_, seen) => seen.With(timestamp, request));
+
+                return Task.CompletedTask;
+
+            };
+
+            server.OnDNSResponseSent    += (_, _, serverType, response, _) => {
+                Interlocked.Increment(ref responsesSent);
+                Metrics.RecordResponse(serverType, response);
+                return Task.CompletedTask;
+            };
+
+            server.OnDNSStreamConnectionRejected += (_, _) => Metrics.RecordTCPConnectionRejected();
+
+            return server;
+
+        }
+
+        private static void ValidateEncryptedDNSPorts(DNSServerSettings Candidate)
+        {
+
+            var tcpPort  = Candidate.TCP && Candidate.Port != IPPort.Zero ? Candidate.Port : (IPPort?) null;
+            var dotPort  = Candidate.DoT.Enabled && Candidate.DoT.EffectivePort != IPPort.Zero ? Candidate.DoT.EffectivePort : (IPPort?) null;
+            var dohPort  = Candidate.DoH.Enabled && Candidate.DoH.EffectivePort != IPPort.Zero ? Candidate.DoH.EffectivePort : (IPPort?) null;
+            var h1Port   = Candidate.DoH.Enabled && Candidate.DoH.HTTP2 && Candidate.DoH.HTTP1Port is IPPort p && p != IPPort.Zero ? p : (IPPort?) null;
+
+            if (tcpPort is not null && dotPort == tcpPort)
+                throw new InvalidOperationException($"DNS over TCP and DNS over TLS cannot share port {tcpPort}.");
+
+            if (tcpPort is not null && (dohPort == tcpPort || h1Port == tcpPort))
+                throw new InvalidOperationException($"DNS over TCP and DNS over HTTPS cannot share port {tcpPort}.");
+
+            if (dotPort is not null && (dohPort == dotPort || h1Port == dotPort))
+                throw new InvalidOperationException($"DNS over TLS and DNS over HTTPS cannot share port {dotPort}.");
+
+            if (dohPort is not null && h1Port == dohPort)
+                throw new InvalidOperationException($"The HTTP/2 and HTTP/1.1 DoH listeners cannot share port {dohPort}.");
+
+        }
+
+        private EncryptedDNSCertificate MakeCertificate(WebCertificateSource  Source,
+                                                        String                ListenerName,
+                                                        String                Label)
+
+            => new (Source.Beside(ConfigFile.Path),
+                    ListenerCertificates.For(CertificateUsage.Parse(ListenerName), Label),
+                    ListenerName,
+                    Label,
+                    Log);
+
+        private sealed class EncryptedDNSCertificate
+        {
+
+            public WebCertificateSource    Source        { get; }
+            public ListenerCertificate     Chooser       { get; }
+            public String                  ListenerName  { get; }
+            public String                  Label         { get; }
+
+            private readonly ServerCertificateFile?  files;
+
+            public EncryptedDNSCertificate(WebCertificateSource  Source,
+                                           ListenerCertificate   Chooser,
+                                           String                ListenerName,
+                                           String                Label,
+                                           EventLog              Log)
+            {
+
+                this.Source        = Source;
+                this.Chooser       = Chooser;
+                this.ListenerName  = ListenerName;
+                this.Label         = Label;
+
+                if (!Source.IsStore)
+                {
+
+                    this.files = new ServerCertificateFile(Source.FullChain!, Source.PrivateKey);
+
+                    this.files.OnLoadFailed += error => Log.Warning($"The certificate of {Label} was not taken from {Source}: {error}",
+                                                                    "dnsserver", ListenerName, "tls", "security");
+
+                    if (this.files.LastError is String error)
+                        Log.Warning($"The certificate of {Label} could not be read from {Source}: {error}",
+                                    "dnsserver", ListenerName, "tls", "security");
+
+                }
+
+            }
+
+            public ServerCertificateChain? Current
+                => Source.IsStore
+                       ? Chooser.Current
+                       : files!.Current;
+
+            public CertificateEntry? StoreEntry
+                => Source.IsStore
+                       ? Chooser.Entry
+                       : null;
+
+            public String? LastError
+                => files?.LastError;
+
+            public JObject ToJSON()
+            {
+
+                var current = Current;
+                var entry   = StoreEntry;
+
+                return new JObject(
+                           new JProperty("certificate",  Source.IsStore ? WebTLSConfiguration.StoreText : "files"),
+                           new JProperty("fullchain",    Source.FullChain),
+                           new JProperty("privateKey",   Source.PrivateKey),
+                           new JProperty("label",        entry?.Label),
+                           new JProperty("shows",        current?.Certificate.Subject),
+                           new JProperty("thumbprint",   current is not null ? CertificateEntry.ThumbprintOf(current.Certificate) : null),
+                           new JProperty("notAfter",     current?.Certificate.NotAfter.ToUniversalTime().ToString("o")),
+                           new JProperty("problem",      current is null
+                                                             ? LastError ?? (Source.IsStore
+                                                                                 ? $"The store holds no TLS server identity for '{ListenerName}' that is switched on and valid now."
+                                                                                 : "The files hold no certificate yet.")
+                                                             : LastError)
+                       );
+
+            }
 
         }
 
@@ -590,15 +1285,20 @@ namespace cloud.charging.open.DNSServer
                                      IReadOnlyList<Zone>    Zones)
         {
 
-            if (!ConfigFile.TryMergeSection(DNSServerSettings.SectionName,
-                                            new JObject(new JProperty("records", new JArray(Lines)),
-                                                        new JProperty("zones",   new JArray(Zones.Select(zone => zone.ToJSON())))),
-                                            out var error))
-                return error;
+            lock (settingsGate)
+            {
 
-            Settings = Settings with { Records = Lines, Zones = Zones };
+                if (!ConfigFile.TryMergeSection(DNSServerSettings.SectionName,
+                                                new JObject(new JProperty("records", new JArray(Lines)),
+                                                            new JProperty("zones",   new JArray(Zones.Select(zone => zone.ToJSON())))),
+                                                out var error))
+                    return error;
 
-            return null;
+                Settings = Settings with { Records = Lines, Zones = Zones };
+
+                return null;
+
+            }
 
         }
 
@@ -614,17 +1314,36 @@ namespace cloud.charging.open.DNSServer
         public void ProbePorts()
         {
 
-            if (Settings.Port == IPPort.Zero || SocketsInherited)
-                return;
+            var addresses = ListenAddresses(Settings.Listen).ToArray();
 
-            foreach (var address in ListenAddresses())
+            if (!SocketsInherited && Settings.Port != IPPort.Zero)
+            {
+                foreach (var address in addresses)
+                {
+
+                    if (Settings.UDP)
+                        Probe(address, SocketType.Dgram,  ProtocolType.Udp, Settings.Port, DNSUDPPort);
+
+                    if (Settings.TCP)
+                        Probe(address, SocketType.Stream, ProtocolType.Tcp, Settings.Port, DNSTCPPort);
+
+                }
+            }
+
+            if (Settings.DoT.Enabled && dotCertificate.Current is not null && Settings.DoT.EffectivePort != IPPort.Zero)
+                foreach (var address in addresses)
+                    Probe(address, SocketType.Stream, ProtocolType.Tcp, Settings.DoT.EffectivePort, DNSDOTPort);
+
+            if (Settings.DoH.Enabled && dohCertificate.Current is not null)
             {
 
-                if (Settings.UDP)
-                    Probe(address, SocketType.Dgram,  ProtocolType.Udp, Settings.Port, DNSUDPPort);
+                if (Settings.DoH.EffectivePort != IPPort.Zero)
+                    foreach (var address in addresses)
+                        Probe(address, SocketType.Stream, ProtocolType.Tcp, Settings.DoH.EffectivePort, DNSDOHPort);
 
-                if (Settings.TCP)
-                    Probe(address, SocketType.Stream, ProtocolType.Tcp, Settings.Port, DNSTCPPort);
+                if (Settings.DoH.HTTP2 && Settings.DoH.HTTP1Port is IPPort h1Port && h1Port != IPPort.Zero)
+                    foreach (var address in addresses)
+                        Probe(address, SocketType.Stream, ProtocolType.Tcp, h1Port, DNSDOHPort);
 
             }
 
@@ -664,11 +1383,11 @@ namespace cloud.charging.open.DNSServer
         /// The addresses DNS is bound to: both wildcards for "any", the one
         /// address otherwise.
         /// </summary>
-        private IEnumerable<IPAddress> ListenAddresses()
+        private static IEnumerable<IPAddress> ListenAddresses(org.GraphDefined.Vanaheimr.Hermod.IPAddress Listen)
 
-            => Settings.Listen is IPvXAddress
+            => Listen is IPvXAddress
                    ? [ IPAddress.IPv6Any, IPAddress.Any ]
-                   : [ Settings.Listen.ToDotNet() ];
+                   : [ Listen.ToDotNet() ];
 
         #endregion
 
@@ -681,18 +1400,44 @@ namespace cloud.charging.open.DNSServer
         protected override async Task OnListening()
         {
 
-            ProbePorts();
+            await serverLifecycleGate.WaitAsync().ConfigureAwait(false);
 
-            await Server.Start();
+            try
+            {
 
-            // Hermod binds before its listeners first wait, and they are not
-            // waited for: a bind that failed after the probe is only seen in a
-            // socket that is not there.
-            if (Server.Options.EnableUDPUnicast && Server.ActiveUDPUnicastSocket is null)
-                throw new PortUnavailableException(Settings.Port, new SocketException((Int32) SocketError.AddressAlreadyInUse), DNSUDPPort);
+                // Rebuilt here so certificates imported after the constructor
+                // (e.g. --import-tls-server-identity) are picked up before binding.
+                Server = CreateServer(Settings, dotCertificate, dohCertificate);
 
-            if (Server.Options.EnableTCPUnicast && Server.ActiveTCPUnicastSocket is null)
-                throw new PortUnavailableException(Settings.Port, new SocketException((Int32) SocketError.AddressAlreadyInUse), DNSTCPPort);
+                ProbePorts();
+
+                await Server.Start().ConfigureAwait(false);
+
+                // Hermod binds before its listeners first wait, and they are not
+                // waited for: a bind that failed after the probe is only seen in a
+                // socket that is not there.
+                if (Server.Options.EnableUDPUnicast && Server.ActiveUDPUnicastSocket is null)
+                    throw new PortUnavailableException(Settings.Port, new SocketException((Int32) SocketError.AddressAlreadyInUse), DNSUDPPort);
+
+                if (Server.Options.EnableTCPUnicast && Server.ActiveTCPUnicastSocket is null)
+                    throw new PortUnavailableException(Settings.Port, new SocketException((Int32) SocketError.AddressAlreadyInUse), DNSTCPPort);
+
+                if (Server.Options.EnableTLSUnicast && Server.ActiveTLSUnicastSocket is null)
+                    throw new PortUnavailableException(Settings.DoT.EffectivePort, new SocketException((Int32) SocketError.AddressAlreadyInUse), DNSDOTPort);
+
+                if (Server.Options.EnableHTTP2Unicast && Server.ActiveHTTP2UnicastSocket is null)
+                    throw new PortUnavailableException(Settings.DoH.EffectivePort, new SocketException((Int32) SocketError.AddressAlreadyInUse), DNSDOHPort);
+
+                if (Server.Options.EnableHTTPSUnicast && Server.ActiveHTTPSUnicastSocket is null)
+                    throw new PortUnavailableException(Settings.DoH.HTTP2 && Settings.DoH.HTTP1Port is IPPort h1 ? h1 : Settings.DoH.EffectivePort,
+                                                       new SocketException((Int32) SocketError.AddressAlreadyInUse),
+                                                       DNSDOHPort);
+
+            }
+            finally
+            {
+                serverLifecycleGate.Release();
+            }
 
         }
 
@@ -707,9 +1452,14 @@ namespace cloud.charging.open.DNSServer
 
             Log.Notice($"DNS is answered {ListenersText()}, with {Records.Count} record(s)" +
                        (Records.Zones.Count > 0
-                            ? $" and {Records.Zones.Count} zone(s)."
+                            ? $" and {Records.Zones.Count} zone(s)"
+                            : "") +
+                       (Settings.Forward.Enabled
+                            ? ", forwarding unheld names upstream."
                             : "."),
                        "dnsserver");
+
+            LogEncryptedListeners();
 
             foreach (var zone in Records.Zones.Where(zone => zone.Transfer.Count > 0 || zone.TransferKeys.Count > 0 || zone.Notify.Count > 0))
                 Log.Info($"The zone {zone.Name.FullName} is transferred to {TransferText(zone)}" +
@@ -718,6 +1468,9 @@ namespace cloud.charging.open.DNSServer
 
             // RFC 1996 §3.10: a zone may have changed while the server did not run.
             Notifier.All(Records.Zones);
+
+            // Start pulling any configured secondary zones from their primaries.
+            Synchronizer.Start();
 
             if (Settings.SSHEnabled)
             {
@@ -746,6 +1499,36 @@ namespace cloud.charging.open.DNSServer
 
         }
 
+        private void LogEncryptedListeners()
+        {
+
+            var listen = DNSServerSettings.TextOf(Settings.Listen);
+
+            if (Settings.DoT.Enabled)
+            {
+                if (TLSSocket is IPSocket tlsSocket)
+                    Log.Notice($"DNS over TLS (DoT, RFC 7858) is answered on tls://{listen}:{tlsSocket.Port}.",
+                               "dnsserver", "dot", "tls");
+                else
+                    Log.Warning($"DNS over TLS (DoT) is switched on, but has no certificate to show yet ({dotCertificate.ToJSON()["problem"]}). " +
+                                $"Add a TLS server identity for '{DoTListener}' to the certificate store, or configure PEM files.",
+                                "dnsserver", "dot", "tls");
+            }
+
+            if (Settings.DoH.Enabled)
+            {
+                if (DoHSocket is IPSocket dohSocket)
+                    Log.Notice($"DNS over HTTPS (DoH, RFC 8484) is answered on https://{listen}:{dohSocket.Port}{Settings.DoH.EffectivePath}" +
+                               $" ({(Settings.DoH.HTTP2 ? "HTTP/2 + HTTP/1.1 via ALPN" : "HTTP/1.1")}).",
+                               "dnsserver", "doh", "tls");
+                else
+                    Log.Warning($"DNS over HTTPS (DoH) is switched on, but has no certificate to show yet ({dohCertificate.ToJSON()["problem"]}). " +
+                                $"Add a TLS server identity for '{DoHListener}' to the certificate store, or configure PEM files.",
+                                "dnsserver", "doh", "tls");
+            }
+
+        }
+
         #endregion
 
         #region (protected override) OnStopping()
@@ -753,11 +1536,21 @@ namespace cloud.charging.open.DNSServer
         protected override async Task OnStopping()
         {
 
-            Notifier.Stop();
+            Notifier.Dispose();
+            Synchronizer.Dispose();
 
-            await Server.Stop();
+            await serverLifecycleGate.WaitAsync().ConfigureAwait(false);
 
-            await base.OnStopping();
+            try
+            {
+                await Server.Stop().ConfigureAwait(false);
+            }
+            finally
+            {
+                serverLifecycleGate.Release();
+            }
+
+            await base.OnStopping().ConfigureAwait(false);
 
         }
 
@@ -772,20 +1565,49 @@ namespace cloud.charging.open.DNSServer
         public String ListenersText()
         {
 
+            var listen      = DNSServerSettings.TextOf(Settings.Listen);
+            var listenHost  = Settings.Listen.IsIPv6 && Settings.Listen is not IPvXAddress
+                                  ? $"[{listen}]"
+                                  : listen;
+
+            String plainText;
+
             // Where systemd bound them, which "port" and "listen" do not say.
             if (SocketsInherited)
-                return String.Join(" and ", InheritedUDPSockets.Concat(InheritedTCPSockets).Select(TextOf)) + " (from systemd)";
+                plainText = String.Join(" and ", InheritedUDPSockets.Concat(InheritedTCPSockets).Select(TextOf)) + " (from systemd)";
+            else
+            {
 
-            var listen    = DNSServerSettings.TextOf(Settings.Listen);
-            var listeners = new List<String>();
+                var plain = new List<String>();
 
-            if (Settings.UDP)
-                listeners.Add($"udp://{listen}:{UDPSocket?.Port ?? Settings.Port}");
+                if (Settings.UDP)
+                    plain.Add($"udp://{listenHost}:{UDPSocket?.Port ?? Settings.Port}");
 
-            if (Settings.TCP)
-                listeners.Add($"tcp://{listen}:{TCPSocket?.Port ?? Settings.Port}");
+                if (Settings.TCP)
+                    plain.Add($"tcp://{listenHost}:{TCPSocket?.Port ?? Settings.Port}");
 
-            return String.Join(" and ", listeners);
+                plainText = plain.Count > 0 ? String.Join(" and ", plain) : "UDP/TCP off";
+
+            }
+
+            var encrypted = new List<String>();
+
+            if (TLSSocket is IPSocket tlsSocket)
+                encrypted.Add($"tls://{listenHost}:{tlsSocket.Port}");
+            else if (!IsServing && Settings.DoT.Enabled)
+                encrypted.Add($"tls://{listenHost}:{Settings.DoT.EffectivePort}");
+
+            if (DoHSocket is IPSocket dohSocket)
+                encrypted.Add($"https://{listenHost}:{dohSocket.Port}{Settings.DoH.EffectivePath}");
+            else if (!IsServing && Settings.DoH.Enabled)
+                encrypted.Add($"https://{listenHost}:{Settings.DoH.EffectivePort}{Settings.DoH.EffectivePath}");
+
+            if (DoHHTTP1Socket is IPSocket h1Socket)
+                encrypted.Add($"https://{listenHost}:{h1Socket.Port}{Settings.DoH.EffectivePath} (HTTP/1.1)");
+
+            return encrypted.Count == 0
+                       ? plainText
+                       : $"{plainText}, {String.Join(", ", encrypted)}";
 
         }
 
@@ -841,8 +1663,33 @@ namespace cloud.charging.open.DNSServer
             => new (
                    new JProperty("serving",           IsServing),
                    new JProperty("listen",            DNSServerSettings.TextOf(Settings.Listen)),
+                   new JProperty("socketsInherited",  SocketsInherited),
+                   new JProperty("inheritedSockets",  new JArray(InheritedUDPSockets.Concat(InheritedTCPSockets).Select(TextOf))),
                    new JProperty("udp",               UDPSocket?.ToString()),
                    new JProperty("tcp",               TCPSocket?.ToString()),
+                   new JProperty("serveLinkLocal",    Settings.ServeLinkLocal),
+                   new JProperty("forward",           new JObject(
+                       new JProperty("enabled",           Settings.Forward.Enabled),
+                       new JProperty("timeout",           Settings.Forward.Timeout is TimeSpan t ? (Int64) t.TotalSeconds : null)
+                   )),
+                   new JProperty("dot",               new JObject(
+                       new JProperty("enabled",           Settings.DoT.Enabled),
+                       new JProperty("served",            TLSSocket is not null),
+                       new JProperty("port",              (TLSSocket?.Port ?? Settings.DoT.EffectivePort).ToUInt16()),
+                       new JProperty("socket",            TLSSocket?.ToString()),
+                       new JProperty("certificate",       dotCertificate.ToJSON())
+                   )),
+                   new JProperty("doh",               new JObject(
+                       new JProperty("enabled",           Settings.DoH.Enabled),
+                       new JProperty("served",            DoHSocket is not null || DoHHTTP1Socket is not null),
+                       new JProperty("port",              (DoHSocket?.Port ?? DoHHTTP1Socket?.Port ?? Settings.DoH.EffectivePort).ToUInt16()),
+                       new JProperty("path",              Settings.DoH.EffectivePath.ToString()),
+                       new JProperty("http2",             Settings.DoH.HTTP2),
+                       new JProperty("http1Port",         DoHHTTP1Socket?.Port.ToUInt16() ?? Settings.DoH.HTTP1Port?.ToUInt16()),
+                       new JProperty("socket",            (DoHSocket ?? DoHHTTP1Socket)?.ToString()),
+                       new JProperty("http1Socket",       DoHSocket is not null ? DoHHTTP1Socket?.ToString() : null),
+                       new JProperty("certificate",       dohCertificate.ToJSON())
+                   )),
                    new JProperty("records",           Records.Count),
                    new JProperty("zones",             new JArray(Records.Zones.Select(zone => zone.Name.FullName))),
                    new JProperty("recordTypes",       new JObject(Records.All.
@@ -851,6 +1698,8 @@ namespace cloud.charging.open.DNSServer
                                                                       Select  (group  => new JProperty(group.Key, group.Count())))),
                    new JProperty("requestsReceived",  RequestsReceived),
                    new JProperty("responsesSent",     ResponsesSent),
+                   new JProperty("rateLimit",         Settings.RateLimit.ToJSON()),
+                   new JProperty("metrics",           Metrics.ToJSON(Server.ActiveStreamConnections)),
                    new JProperty("ssh",               new JObject(
                        new JProperty("enabled",           Settings.SSHEnabled),
                        new JProperty("served",            DNSOverSSH),

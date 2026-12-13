@@ -173,14 +173,23 @@ namespace cloud.charging.open.DNSServer.SecureShell
         #endregion
 
 
-        #region Knows(Username)
+        #region Knows(Username, IgnoreCase = false)
 
         /// <summary>
         /// Whether the name is a DNS client - let in or not.
         /// </summary>
         public Boolean Knows(User_Id Username)
+            => Knows(Username, IgnoreCase: false);
 
-            => clients.ContainsKey(Username.ToString());
+        /// <summary>
+        /// Whether the name is a DNS client - let in or not.
+        /// </summary>
+        public Boolean Knows(User_Id  Username,
+                             Boolean  IgnoreCase)
+
+            => IgnoreCase
+                   ? clients.Keys.Any(known => String.Equals(known, Username.ToString(), StringComparison.OrdinalIgnoreCase))
+                   : clients.ContainsKey(Username.ToString());
 
         #endregion
 

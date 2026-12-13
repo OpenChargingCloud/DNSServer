@@ -10,5 +10,5 @@ import { everyPageIn } from '@node/../test/pages.ts';
 
 
 everyPageIn(new URL('./', import.meta.url), {
-    withForms: [ 'records.ts', 'zones.ts', 'dnsClients.ts' ]
+    withForms: [ 'nameServer.ts', 'records.ts', 'zones.ts', 'dnsClients.ts' ]
 });

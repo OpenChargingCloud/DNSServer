@@ -69,10 +69,11 @@ namespace cloud.charging.open.DNSServer
         /// What a question is looked up in: every zone with its own store,
         /// the longest name first, and the store of the records in none.
         /// </summary>
-        private sealed record Stores(IReadOnlyList<(Zone Zone, InMemoryDNSZone Store)>  Zones,
-                                     InMemoryDNSZone                                     Rest);
+        private sealed record Stores(IReadOnlyList<(Zone Zone, InMemoryDNSZone? Store)>  Zones,
+                                     InMemoryDNSZone                                      Rest,
+                                     IReadOnlySet<String>                                 RestNames);
 
-        private volatile Stores stores = new ([], new InMemoryDNSZone());
+        private volatile Stores stores = new ([], new InMemoryDNSZone(), new HashSet<String>(StringComparer.Ordinal));
 
         /// <summary>
         /// The types of record that are added and removed at the command line,
@@ -86,18 +87,34 @@ namespace cloud.charging.open.DNSServer
                                                                                         DNSResourceRecordTypes.CNAME,
                                                                                         DNSResourceRecordTypes.MX,
                                                                                         DNSResourceRecordTypes.SRV,
-                                                                                        DNSResourceRecordTypes.PTR
+                                                                                        DNSResourceRecordTypes.PTR,
+                                                                                        DNSResourceRecordTypes.CAA,
+                                                                                        DNSResourceRecordTypes.TLSA,
+                                                                                        DNSResourceRecordTypes.SSHFP,
+                                                                                        DNSResourceRecordTypes.SVCB,
+                                                                                        DNSResourceRecordTypes.HTTPS
                                                                                     ];
 
         /// <summary>
-        /// The types of record that answer with a name - and are removed by
-        /// it: the mail exchange of an MX record, the target of an SRV or PTR
-        /// record.
+        /// The types of record that answer with a name - and may be removed by
+        /// that name alone when their numbers or parameters are omitted.
         /// </summary>
         public static readonly IReadOnlyList<DNSResourceRecordTypes>  RemovedByName  = [
                                                                                            DNSResourceRecordTypes.MX,
                                                                                            DNSResourceRecordTypes.SRV,
-                                                                                           DNSResourceRecordTypes.PTR
+                                                                                           DNSResourceRecordTypes.PTR,
+                                                                                           DNSResourceRecordTypes.SVCB,
+                                                                                           DNSResourceRecordTypes.HTTPS
+                                                                                       ];
+
+        /// <summary>
+        /// The types of record that carry hexadecimal key or certificate data -
+        /// and may be removed by that hexadecimal value alone when their numbers
+        /// are omitted.
+        /// </summary>
+        public static readonly IReadOnlyList<DNSResourceRecordTypes>  RemovedByHex   = [
+                                                                                           DNSResourceRecordTypes.TLSA,
+                                                                                           DNSResourceRecordTypes.SSHFP
                                                                                        ];
 
         #endregion
@@ -107,7 +124,14 @@ namespace cloud.charging.open.DNSServer
         /// <summary>
         /// The TTL of the SOA and NS records the zones make.
         /// </summary>
-        public TimeSpan  DefaultTTL  { get; }
+        public TimeSpan  DefaultTTL          { get; }
+
+        /// <summary>
+        /// Whether names neither in a zone nor among the standalone records are
+        /// answered NotAuthoritative (REFUSED) so an upstream forwarder asks
+        /// for them (RFC 8499 §6), rather than NameError (NXDOMAIN).
+        /// </summary>
+        public Boolean   ForwardUnheldNames  { get; set; }
 
         /// <summary>
         /// Every zone the name server is authoritative for, in the order they
@@ -360,6 +384,15 @@ namespace cloud.charging.open.DNSServer
             lock (gate)
             {
 
+                if (zones.Where(zone => zone.Contains(name)).
+                          OrderByDescending(zone => zone.Apex.Length).
+                          FirstOrDefault() is { IsSecondary: true } secondaryZone)
+                {
+                    Error = $"{fullName} lies in the secondary zone {secondaryZone.Name.FullName} (transferred from {String.Join(", ", secondaryZone.Primaries.Select(Zone.TextOf))}): " +
+                             "its records come from its primary and cannot be added here.";
+                    return false;
+                }
+
                 if (Record is CNAME && zones.FirstOrDefault(zone => zone.Apex == name) is Zone apexOf)
                 {
                     Error = $"{fullName} is the name of the zone {apexOf.Name.FullName}, with its SOA and NS records: " +
@@ -448,6 +481,15 @@ namespace cloud.charging.open.DNSServer
 
             lock (gate)
             {
+
+                if (zones.Where(zone => zone.Contains(name)).
+                          OrderByDescending(zone => zone.Apex.Length).
+                          FirstOrDefault() is { IsSecondary: true } secondaryZone)
+                {
+                    Error = $"{Name} lies in the secondary zone {secondaryZone.Name.FullName} (transferred from {String.Join(", ", secondaryZone.Primaries.Select(Zone.TextOf))}): " +
+                             "its records come from its primary and cannot be removed here.";
+                    return false;
+                }
 
                 var gone = records.Where(record => Normalized(record.DomainName.FullName) == name &&
                                                    record.Type == Type &&
@@ -560,13 +602,26 @@ namespace cloud.charging.open.DNSServer
 
         #endregion
 
-        #region (static) ValueOf(Record)
+        #region (static) ValueOf(Record) / RDataOf(Record)
+
+        private static readonly Regex zoneFileParts = new (@"^(\S+)\s+(\d+)\s+(\S+)\s+(\S+)\s*(.*)$", RegexOptions.Compiled);
+
+        /// <summary>
+        /// The presentation RDATA of a record, as a zone-file line writes it.
+        /// </summary>
+        public static String RDataOf(IDNSResourceRecord Record)
+        {
+            var match = zoneFileParts.Match(Record.ToZoneFileString());
+            return match.Success ? match.Groups[5].Value.Trim() : "";
+        }
 
         /// <summary>
         /// What a record of a type that can be added and removed here is removed
-        /// by: the address of an A or AAAA record, the text of a TXT record, the
-        /// name a CNAME points to, the mail exchange of an MX record, the target
-        /// of an SRV or PTR record - null for every other type.
+        /// by when its leading numbers are omitted: the address of an A or AAAA
+        /// record, the text of a TXT record, the name a CNAME points to, the mail
+        /// exchange of an MX record, the target of an SRV, PTR, SVCB or HTTPS
+        /// record, the value of a CAA record, the hexadecimal data of a TLSA or
+        /// SSHFP record - null for every other type.
         /// </summary>
         public static String? ValueOf(IDNSResourceRecord Record)
 
@@ -579,6 +634,11 @@ namespace cloud.charging.open.DNSServer
                    MX    mx     => mx.Exchange.FullName,
                    SRV   srv    => srv.Target.FullName,
                    PTR   ptr    => ptr.Target.FullName,
+                   CAA   caa    => caa.Value,
+                   TLSA  tlsa   => Convert.ToHexString(tlsa.CertificateAssociationData).ToLowerInvariant(),
+                   SSHFP sshfp  => Convert.ToHexString(sshfp.Fingerprint).ToLowerInvariant(),
+                   SVCB  svcb   => svcb.TargetName.FullName,
+                   HTTPS https  => https.TargetName.FullName,
                    _            => null
                };
 
@@ -598,6 +658,11 @@ namespace cloud.charging.open.DNSServer
                    MX    mx     => $"the mail exchange {mx.Exchange.FullName}, preference {mx.Preference}",
                    SRV   srv    => $"the service at {srv.Target.FullName} port {srv.Port.ToUInt16()}, priority {srv.Priority}, weight {srv.Weight}",
                    PTR   ptr    => $"the name {ptr.Target.FullName}",
+                   CAA   caa    => $"CAA {caa.Flags} {caa.Tag} \"{caa.Value}\"",
+                   TLSA  tlsa   => $"TLSA {tlsa.CertificateUsage} {tlsa.Selector} {tlsa.MatchingType} {Convert.ToHexString(tlsa.CertificateAssociationData).ToLowerInvariant()}",
+                   SSHFP sshfp  => $"SSHFP {(Byte) sshfp.FingerprintAlgorithm} {(Byte) sshfp.FingerprintType} {Convert.ToHexString(sshfp.Fingerprint).ToLowerInvariant()}",
+                   SVCB  svcb   => $"SVCB {RDataOf(svcb)}",
+                   HTTPS https  => $"HTTPS {RDataOf(https)}",
                    _            => ValueOf(Record) ?? Record.ToZoneFileString()
                };
 
@@ -624,9 +689,43 @@ namespace cloud.charging.open.DNSServer
                                             s1.Port     == s2.Port     &&
                                             Normalized(s1.Target.FullName) == Normalized(s2.Target.FullName),
                    (PTR   p1, PTR   p2)  => Normalized(p1.Target.FullName) == Normalized(p2.Target.FullName),
+                   (CAA   c1, CAA   c2)  => c1.Flags == c2.Flags &&
+                                            String.Equals(c1.Tag, c2.Tag, StringComparison.OrdinalIgnoreCase) &&
+                                            String.Equals(c1.Value, c2.Value, StringComparison.Ordinal),
+                   (TLSA  t1, TLSA  t2)  => t1.CertificateUsage == t2.CertificateUsage &&
+                                            t1.Selector         == t2.Selector         &&
+                                            t1.MatchingType     == t2.MatchingType     &&
+                                            t1.CertificateAssociationData.AsSpan().SequenceEqual(t2.CertificateAssociationData),
+                   (SSHFP s1, SSHFP s2)  => s1.FingerprintAlgorithm == s2.FingerprintAlgorithm &&
+                                            s1.FingerprintType      == s2.FingerprintType      &&
+                                            s1.Fingerprint.AsSpan().SequenceEqual(s2.Fingerprint),
+                   (SVCB  s1, SVCB  s2)  => s1.Priority == s2.Priority &&
+                                            Normalized(s1.TargetName.FullName) == Normalized(s2.TargetName.FullName) &&
+                                            SameSvcParameters(s1.SVCParameters, s2.SVCParameters),
+                   (HTTPS h1, HTTPS h2)  => h1.Priority == h2.Priority &&
+                                            Normalized(h1.TargetName.FullName) == Normalized(h2.TargetName.FullName) &&
+                                            SameSvcParameters(h1.SVCParameters, h2.SVCParameters),
                    _                     => Record1.Type == Record2.Type &&
                                             Record1.ToZoneFileString() == Record2.ToZoneFileString()
                };
+
+        private static Boolean SameSvcParameters(IEnumerable<SVCParameter> Parameters1,
+                                                 IEnumerable<SVCParameter> Parameters2)
+        {
+
+            var p1 = Parameters1.OrderBy(p => p.Key).ToArray();
+            var p2 = Parameters2.OrderBy(p => p.Key).ToArray();
+
+            if (p1.Length != p2.Length)
+                return false;
+
+            for (var i = 0; i < p1.Length; i++)
+                if (p1[i].Key != p2[i].Key || !p1[i].Value.AsSpan().SequenceEqual(p2[i].Value))
+                    return false;
+
+            return true;
+
+        }
 
         #endregion
 
@@ -647,6 +746,11 @@ namespace cloud.charging.open.DNSServer
                    MX    mx     => new MX   (DomainName.ParseLenient(mx.   DomainName.FullName), mx.   Class, TTL, mx.Preference, mx.Exchange),
                    SRV   srv    => new SRV  (srv.  DomainName, srv.  Class, TTL, srv.Priority, srv.Weight, srv.Port, srv.Target),
                    PTR   ptr    => new PTR  (ptr.  DomainName, ptr.  Class, TTL, ptr.Target),
+                   CAA   caa    => new CAA  (DomainName.ParseLenient(caa.  DomainName.FullName), caa.  Class, TTL, caa.Flags, caa.Tag, caa.Value),
+                   TLSA  tlsa   => new TLSA (DomainName.ParseLenient(tlsa. DomainName.FullName), tlsa. Class, TTL, tlsa.CertificateUsage, tlsa.Selector, tlsa.MatchingType, tlsa.CertificateAssociationData),
+                   SSHFP sshfp  => new SSHFP(DomainName.ParseLenient(sshfp.DomainName.FullName), sshfp.Class, TTL, sshfp.FingerprintAlgorithm, sshfp.FingerprintType, sshfp.Fingerprint),
+                   SVCB  svcb   => new SVCB (DomainName.ParseLenient(svcb. DomainName.FullName), svcb. Class, TTL, svcb.Priority, svcb.TargetName, svcb.SVCParameters),
+                   HTTPS https  => new HTTPS(DomainName.ParseLenient(https.DomainName.FullName), https.Class, TTL, https.Priority, https.TargetName, https.SVCParameters),
                    _            => Record
                };
 
@@ -788,6 +892,35 @@ namespace cloud.charging.open.DNSServer
 
         }
 
+        /// <summary>
+        /// The zone with the exact given apex name, or null where there is none.
+        /// </summary>
+        public Zone? ExactZoneOf(String Name)
+        {
+
+            var apex = Normalized(Name);
+
+            lock (gate)
+                return zones.FirstOrDefault(zone => zone.Apex == apex);
+
+        }
+
+        /// <summary>
+        /// Whether the given name is the apex of a secondary zone that has not
+        /// yet completed an initial transfer or whose expire timer has elapsed.
+        /// </summary>
+        public Boolean IsUnavailableSecondary(String Name)
+        {
+
+            var apex   = Normalized(Name);
+            var moment = now();
+
+            lock (gate)
+                return zones.FirstOrDefault(zone => zone.Apex == apex) is { IsSecondary: true } secondary &&
+                       (!secondary.HasSyncedData || secondary.IsExpired(moment));
+
+        }
+
         #endregion
 
         #region TransferOf(Name)
@@ -815,6 +948,28 @@ namespace cloud.charging.open.DNSServer
 
                 if (zones.FirstOrDefault(zone => zone.Apex == apex) is not Zone zone)
                     return null;
+
+                if (zone.IsSecondary)
+                {
+
+                    if (!zone.HasSyncedData || zone.IsExpired(now()))
+                        return null;
+
+                    var secondarySOA = zone.SOA(DefaultTTL);
+                    var secondaryRecords = new List<IDNSResourceRecord>(zone.SyncedRecords.Count + 2) { secondarySOA };
+
+                    if (!zone.SyncedRecords.Any(record => record.Type == DNSResourceRecordTypes.NS &&
+                                                          Normalized(record.DomainName.FullName) == zone.Apex))
+                    {
+                        secondaryRecords.AddRange(zone.NS(DefaultTTL));
+                    }
+
+                    secondaryRecords.AddRange(zone.SyncedRecords);
+                    secondaryRecords.Add(secondarySOA);
+
+                    return (zone, secondaryRecords);
+
+                }
 
                 Zone? OwnerOf(String NormalizedName)
 
@@ -923,6 +1078,259 @@ namespace cloud.charging.open.DNSServer
 
         #endregion
 
+        #region TrySetZoneSOA(...) / TrySetZonePrimaries(...) / TryApplySecondaryTransfer(...) / TryTouchSecondaryRefresh(...)
+
+        /// <summary>
+        /// Updates the SOA parameters and/or authoritative NS list of a primary
+        /// zone at runtime, advancing its serial whenever any SOA or NS field
+        /// changed so secondaries and caches pick up the new values.
+        /// </summary>
+        public Boolean TrySetZoneSOA(String                             Name,
+                                     IReadOnlyList<DomainName>?         NameServers,
+                                     org.GraphDefined.Vanaheimr.Hermod.Mail.SimpleEMailAddress?  Hostmaster,
+                                     TimeSpan?                          Refresh,
+                                     TimeSpan?                          Retry,
+                                     TimeSpan?                          Expire,
+                                     TimeSpan?                          Minimum,
+                                     out Zone?                          Changed,
+                                     [NotNullWhen(false)] out String?   Error,
+                                     out Boolean                        NotSaved,
+                                     out Boolean                        NotFound)
+        {
+
+            Changed   = null;
+            NotSaved  = false;
+            NotFound  = false;
+
+            var apex  = Normalized(Name);
+
+            lock (gate)
+            {
+
+                if (zones.FirstOrDefault(zone => zone.Apex == apex) is not Zone zone)
+                {
+                    NotFound = true;
+                    Error    = $"The name server is not authoritative for {Name}.";
+                    return false;
+                }
+
+                if (zone.IsSecondary)
+                {
+                    Error = $"{zone.Name.FullName} is a secondary zone (transferred from {String.Join(", ", zone.Primaries.Select(Zone.TextOf))}): " +
+                            "its SOA and NS records come from its primary.";
+                    return false;
+                }
+
+                if (NameServers is { Count: 0 })
+                {
+                    Error = $"The zone {zone.Name.FullName} needs at least one name server.";
+                    return false;
+                }
+
+                var nextNameServers = NameServers ?? zone.NameServers;
+                var nextHostmaster  = Hostmaster  ?? zone.Hostmaster;
+                var nextRefresh     = Refresh     ?? zone.Refresh;
+                var nextRetry       = Retry       ?? zone.Retry;
+                var nextExpire      = Expire      ?? zone.Expire;
+                var nextMinimum     = Minimum     ?? zone.Minimum;
+
+                var sameNS = nextNameServers.Count == zone.NameServers.Count &&
+                             nextNameServers.Zip(zone.NameServers).All(pair => Normalized(pair.First.FullName) == Normalized(pair.Second.FullName));
+
+                var anyChanged = !sameNS                              ||
+                                 nextHostmaster != zone.Hostmaster    ||
+                                 nextRefresh    != zone.Refresh       ||
+                                 nextRetry      != zone.Retry         ||
+                                 nextExpire     != zone.Expire        ||
+                                 nextMinimum    != zone.Minimum;
+
+                var changed = zone with {
+                                  NameServers  = nextNameServers,
+                                  Hostmaster   = nextHostmaster,
+                                  Refresh      = nextRefresh,
+                                  Retry        = nextRetry,
+                                  Expire       = nextExpire,
+                                  Minimum      = nextMinimum,
+                                  Serial       = anyChanged
+                                                     ? Zone.NextSerial(zone.Serial, now())
+                                                     : zone.Serial
+                              };
+
+                if (anyChanged &&
+                    !TryCommit(records, [ .. zones.Select(other => other == zone ? changed : other) ], out Error))
+                {
+                    NotSaved = true;
+                    return false;
+                }
+
+                Error   = null;
+                Changed = changed;
+                return true;
+
+            }
+
+        }
+
+        /// <summary>
+        /// Updates the primary server endpoints and/or TSIG key of a secondary
+        /// zone at runtime.
+        /// </summary>
+        public Boolean TrySetZonePrimaries(String                                 Name,
+                                           IReadOnlyList<System.Net.IPEndPoint>?  Primaries,
+                                           DomainName?                            PrimaryKey,
+                                           Boolean                                UpdatePrimaryKey,
+                                           out Zone?                              Changed,
+                                           [NotNullWhen(false)] out String?       Error,
+                                           out Boolean                            NotSaved,
+                                           out Boolean                            NotFound)
+        {
+
+            Changed   = null;
+            NotSaved  = false;
+            NotFound  = false;
+
+            var apex  = Normalized(Name);
+
+            lock (gate)
+            {
+
+                if (zones.FirstOrDefault(zone => zone.Apex == apex) is not Zone zone)
+                {
+                    NotFound = true;
+                    Error    = $"The name server is not authoritative for {Name}.";
+                    return false;
+                }
+
+                if (!zone.IsSecondary)
+                {
+                    Error = $"{zone.Name.FullName} is a primary zone, not a secondary zone.";
+                    return false;
+                }
+
+                if (Primaries is { Count: 0 })
+                {
+                    Error = $"The secondary zone {zone.Name.FullName} needs at least one primary server.";
+                    return false;
+                }
+
+                var changed = zone with {
+                                  Primaries   = Primaries ?? zone.Primaries,
+                                  PrimaryKey  = UpdatePrimaryKey ? PrimaryKey : zone.PrimaryKey
+                              };
+
+                if (!TryCommit(records, [ .. zones.Select(other => other == zone ? changed : other) ], out Error))
+                {
+                    NotSaved = true;
+                    return false;
+                }
+
+                Changed = changed;
+                return true;
+
+            }
+
+        }
+
+        /// <summary>
+        /// Atomically installs a newly transferred snapshot (SOA and all records
+        /// between the opening and closing SOA) into a secondary zone.
+        /// </summary>
+        public Boolean TryApplySecondaryTransfer(String                             Name,
+                                                 SOA                                OpeningSOA,
+                                                 IReadOnlyList<IDNSResourceRecord>  TransferredRecords,
+                                                 DateTimeOffset                     SyncedAt,
+                                                 out Zone?                          Updated,
+                                                 [NotNullWhen(false)] out String?   Error)
+        {
+
+            Updated  = null;
+            var apex = Normalized(Name);
+
+            lock (gate)
+            {
+
+                if (zones.FirstOrDefault(zone => zone.Apex == apex) is not { IsSecondary: true } zone)
+                {
+                    Error = $"The name server has no secondary zone {Name}.";
+                    return false;
+                }
+
+                var apexNS = TransferredRecords.
+                                 OfType<NS>().
+                                 Where (ns => Normalized(ns.DomainName.FullName) == apex).
+                                 Select(ns => ns.NameServer).
+                                 DistinctBy(ns => Normalized(ns.FullName)).
+                                 ToList();
+
+                // Ensure the SOA MNAME comes first so Zone.SOA() reproduces the
+                // primary's MNAME faithfully.
+                var mname = Normalized(OpeningSOA.Server.FullName);
+                var existingIndex = apexNS.FindIndex(ns => Normalized(ns.FullName) == mname);
+                if (existingIndex > 0)
+                {
+                    var primaryNS = apexNS[existingIndex];
+                    apexNS.RemoveAt(existingIndex);
+                    apexNS.Insert(0, primaryNS);
+                }
+                else if (existingIndex < 0)
+                {
+                    apexNS.Insert(0, OpeningSOA.Server);
+                }
+
+                var updated = zone with {
+                                  NameServers    = apexNS,
+                                  Hostmaster     = OpeningSOA.EMail,
+                                  Serial         = OpeningSOA.Serial,
+                                  Refresh        = OpeningSOA.Refresh,
+                                  Retry          = OpeningSOA.Retry,
+                                  Expire         = OpeningSOA.Expire,
+                                  Minimum        = OpeningSOA.Minimum,
+                                  SOATTL         = OpeningSOA.TimeToLive,
+                                  SyncedAt       = SyncedAt,
+                                  SyncedRecords  = [ .. TransferredRecords ]
+                              };
+
+                if (!TryCommit(records, [ .. zones.Select(other => other == zone ? updated : other) ], out Error))
+                    return false;
+
+                Updated = updated;
+                return true;
+
+            }
+
+        }
+
+        /// <summary>
+        /// Updates <see cref="Zone.SyncedAt"/> of a secondary zone after an SOA
+        /// refresh query confirmed its serial is still current, resetting its
+        /// expire timer (RFC 1034 §4.3.5).
+        /// </summary>
+        public Boolean TryTouchSecondaryRefresh(String                            Name,
+                                                DateTimeOffset                    SyncedAt,
+                                                [NotNullWhen(false)] out String?  Error)
+        {
+
+            var apex = Normalized(Name);
+
+            lock (gate)
+            {
+
+                if (zones.FirstOrDefault(zone => zone.Apex == apex) is not { IsSecondary: true } zone)
+                {
+                    Error = $"The name server has no secondary zone {Name}.";
+                    return false;
+                }
+
+                var updated = zone with { SyncedAt = SyncedAt };
+
+                return TryCommit(records, [ .. zones.Select(other => other == zone ? updated : other) ], out Error);
+
+            }
+
+        }
+
+        #endregion
+
         #region MadeByTheZones()
 
         /// <summary>
@@ -940,8 +1348,29 @@ namespace cloud.charging.open.DNSServer
         /// The SOA and NS records the given zone makes.
         /// </summary>
         public IReadOnlyList<IDNSResourceRecord> MadeBy(Zone Zone)
+        {
 
-            => [ Zone.SOA(DefaultTTL), .. Zone.NS(DefaultTTL) ];
+            if (Zone.IsSecondary)
+            {
+
+                if (!Zone.HasSyncedData)
+                    return [];
+
+                var syncedNS = Zone.SyncedRecords.
+                                   OfType<NS>().
+                                   Where(ns => Normalized(ns.DomainName.FullName) == Zone.Apex).
+                                   Cast<IDNSResourceRecord>().
+                                   ToArray();
+
+                return syncedNS.Length > 0
+                           ? [ Zone.SOA(DefaultTTL), .. syncedNS ]
+                           : [ Zone.SOA(DefaultTTL), .. Zone.NS(DefaultTTL) ];
+
+            }
+
+            return [ Zone.SOA(DefaultTTL), .. Zone.NS(DefaultTTL) ];
+
+        }
 
         #endregion
 
@@ -953,6 +1382,9 @@ namespace cloud.charging.open.DNSServer
         /// </summary>
         public IReadOnlyList<DomainName> NameServersWithoutAddress(Zone Zone)
         {
+
+            if (Zone.IsSecondary)
+                return [];
 
             lock (gate)
                 return [ .. Zone.NameServers.Where(nameServer => {
@@ -987,17 +1419,33 @@ namespace cloud.charging.open.DNSServer
 
             foreach (var (zone, store) in current.Zones)
                 if (zone.Contains(name))
-                    return await store.Lookup(Question, DNSSECOK, CancellationToken).ConfigureAwait(false);
+                {
+
+                    if (zone.IsSecondary && (store is null || zone.IsExpired(now())))
+                        return DNSZoneLookupResult.ServerFailure();
+
+                    return await store!.Lookup(Question, DNSSECOK, CancellationToken).ConfigureAwait(false);
+
+                }
 
             var result = await current.Rest.Lookup(Question, DNSSECOK, CancellationToken).ConfigureAwait(false);
 
             // Above a zone, a name that is not held is no name that does not
             // exist: the zone's names are below it. NXDOMAIN would deny them too
             // (RFC 8020 §2), and it is no name the server is authoritative for.
-            return result.Status == DNSZoneLookupStatus.NameError &&
-                   current.Zones.Any(served => Zone.IsAtOrBelow(served.Zone.Apex, name))
-                       ? DNSZoneLookupResult.NotAuthoritative(HoldsNamesBelow: true)
-                       : result;
+            // And when upstream forwarding is switched on, any name held neither
+            // by a zone nor among the standalone records is NotAuthoritative so
+            // the forwarder passes it upstream (RFC 8499 §6).
+            var aboveZone = current.Zones.Any(served => Zone.IsAtOrBelow(served.Zone.Apex, name));
+
+            if (result.Status == DNSZoneLookupStatus.NameError &&
+                (aboveZone || ForwardUnheldNames))
+            {
+                var holdsBelow = aboveZone || current.RestNames.Any(held => Zone.IsAtOrBelow(held, name));
+                return DNSZoneLookupResult.NotAuthoritative(HoldsNamesBelow: holdsBelow);
+            }
+
+            return result;
 
         }
 
@@ -1097,22 +1545,56 @@ namespace cloud.charging.open.DNSServer
         {
 
             var served = zones.OrderByDescending(zone => zone.Apex.Length).
-                               Select(zone => (Zone: zone, Store: new InMemoryDNSZone().Add(MadeBy(zone)))).
+                               Select(zone => {
+
+                                   if (zone.IsSecondary)
+                                   {
+
+                                       if (!zone.HasSyncedData)
+                                           return (Zone: zone, Store: (InMemoryDNSZone?) null);
+
+                                       var secondaryStore = new InMemoryDNSZone().Add([ zone.SOA(DefaultTTL) ]);
+
+                                       if (!zone.SyncedRecords.Any(record => record.Type == DNSResourceRecordTypes.NS &&
+                                                                             Normalized(record.DomainName.FullName) == zone.Apex))
+                                       {
+                                           secondaryStore.Add(zone.NS(DefaultTTL));
+                                       }
+
+                                       secondaryStore.Add(zone.SyncedRecords);
+
+                                       return (Zone: zone, Store: (InMemoryDNSZone?) secondaryStore);
+
+                                   }
+
+                                   return (Zone: zone, Store: (InMemoryDNSZone?) new InMemoryDNSZone().Add(MadeBy(zone)));
+
+                               }).
                                ToArray();
 
-            var rest   = new InMemoryDNSZone();
+            var rest      = new InMemoryDNSZone();
+            var restNames = new HashSet<String>(StringComparer.Ordinal);
 
             foreach (var record in records)
             {
 
-                var name   = Normalized(record.DomainName.FullName);
-                var store  = served.FirstOrDefault(zone => zone.Zone.Contains(name)).Store ?? rest;
+                var name    = Normalized(record.DomainName.FullName);
+                var matched = served.FirstOrDefault(z => z.Zone.Contains(name));
 
-                store.Add(record);
+                if (matched.Zone is not null)
+                {
+                    if (!matched.Zone.IsSecondary)
+                        matched.Store?.Add(record);
+                }
+                else
+                {
+                    rest.Add(record);
+                    restNames.Add(name);
+                }
 
             }
 
-            stores = new Stores(served, rest);
+            stores = new Stores(served, rest, restNames);
 
         }
 

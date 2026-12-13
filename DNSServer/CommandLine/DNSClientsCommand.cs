@@ -60,7 +60,7 @@ namespace cloud.charging.open.DNSServer.CommandLine
         /// </summary>
         public const String CommandName = "dnsClients";
 
-        private static readonly String[] verbs = [ "add", "remove", "enable", "disable", "ssh" ];
+        private static readonly String[] verbs = [ "add", "remove", "delete", "enable", "disable", "ssh" ];
 
         #endregion
 
@@ -75,18 +75,20 @@ namespace cloud.charging.open.DNSServer.CommandLine
                            : [];
 
             if (Arguments.Length == 2)
-                return verbs.Where (verb => verb.StartsWith(Arguments[1], StringComparison.OrdinalIgnoreCase)).
+                return verbs.Where (verb => verb != "delete" && verb.StartsWith(Arguments[1], StringComparison.OrdinalIgnoreCase)).
                              Select(verb => SuggestionResponse.ParameterCompleted($"{CommandName} {verb}"));
 
-            if (Arguments.Length == 3 && Arguments[1] is "remove" or "enable" or "disable")
+            var sub = Arguments[1].ToLowerInvariant();
+
+            if (Arguments.Length == 3 && sub is "remove" or "delete" or "enable" or "disable")
                 return cli.DNSServer.SSHClients.Clients.
                            Where (client => client.Name.StartsWith(Arguments[2], StringComparison.OrdinalIgnoreCase)).
                            Select(client => SuggestionResponse.ParameterCompleted($"{CommandName} {Arguments[1]} {client.Name}"));
 
-            if (Arguments.Length == 3 && Arguments[1] == "ssh")
+            if (Arguments.Length == 3 && sub == "ssh")
                 return new[] { "on", "off" }.
                            Where (state => state.StartsWith(Arguments[2], StringComparison.OrdinalIgnoreCase)).
-                           Select(state => SuggestionResponse.ParameterCompleted($"{CommandName} ssh {state}"));
+                           Select(state => SuggestionResponse.ParameterCompleted($"{CommandName} {Arguments[1]} {state}"));
 
             return [];
 
@@ -115,8 +117,7 @@ namespace cloud.charging.open.DNSServer.CommandLine
             if (!cli.MayDo(Permission.Edit(DNSServerAccess.NameServer), CommandName, out var refused))
                 return Task.FromResult<String[]>([ refused ]);
 
-            var clients = node.Settings.SSHClients.ToList();
-            var verb    = Arguments[1].ToLowerInvariant();
+            var verb = Arguments[1].ToLowerInvariant();
 
             #region ssh on|off
 
@@ -128,7 +129,7 @@ namespace cloud.charging.open.DNSServer.CommandLine
 
                 var on = Arguments[2].Equals("on", StringComparison.OrdinalIgnoreCase);
 
-                if (!node.TrySetSSHEnabled(on, out var notSaved))
+                if (!node.TrySetSSHEnabled(on, out var notSaved, cli.Caller.ToString()))
                     return Task.FromResult<String[]>([ $"Not saved: {notSaved}" ]);
 
                 return Task.FromResult<String[]>([
@@ -145,8 +146,7 @@ namespace cloud.charging.open.DNSServer.CommandLine
             if (Arguments.Length < 3)
                 return Task.FromResult<String[]>([ Help() ]);
 
-            var name   = Arguments[2];
-            var index  = clients.FindIndex(client => client.Name == name);
+            var name = Arguments[2];
 
             switch (verb)
             {
@@ -162,39 +162,43 @@ namespace cloud.charging.open.DNSServer.CommandLine
                     if (!DNSServerSettings.IsClientName(name))
                         return Task.FromResult<String[]>([ $"'{name}' can not name a DNS client: letters, digits and . _ @ + -, not beginning with a dot." ]);
 
-                    if (index < 0 && clients.Any(client => String.Equals(client.Name, name, StringComparison.OrdinalIgnoreCase)))
-                        return Task.FromResult<String[]>([ $"There is a DNS client '{clients.First(client => String.Equals(client.Name, name, StringComparison.OrdinalIgnoreCase)).Name}' already: a name differs from it in more than upper and lower case." ]);
-
-                    if (index < 0 && User_Id.TryParse(name) is User_Id userId && node.ExtAPI.TryGetUser(userId, out _))
-                        return Task.FromResult<String[]>([ $"'{name}' is an account of this {node.Kind.Name} already, and a name that is both is let in as neither. Choose another name." ]);
-
                     var line = String.Join(" ", Arguments[3..]);
 
                     if (!DNSServerSettings.IsAuthorizedKeyLine(line, out var why))
                         return Task.FromResult<String[]>([ $"Not an authorized_keys line: {why}" ]);
 
-                    if (index < 0)
-                        clients.Add(new DNSClientEntry(name, [ line ]));
-
-                    else
-                    {
-
-                        var existing = clients[index];
-
-                        if (existing.Keys.Contains(line))
-                            return Task.FromResult<String[]>([ $"The DNS client '{name}' has that key already." ]);
-
-                        clients[index] = existing with { Keys = [ .. existing.Keys, line ] };
-
-                    }
-
                     var with = AuthorizedKeysFile.TryParseLine(line, out var added) && added is not null && added.IsCertAuthority
                                    ? $"the user certificates of the CA {FingerprintOf(line)}"
                                    : FingerprintOf(line);
 
-                    return Saved(clients, index < 0
-                                              ? $"The DNS client '{name}' may ask over SSH with {with}."
-                                              : $"The DNS client '{name}' may sign in with {with} as well.");
+                    node.TryUpdateSSHClients(clients => {
+
+                        var index = clients.FindIndex(client => client.Name == name);
+
+                        if (index < 0 && clients.Any(client => String.Equals(client.Name, name, StringComparison.OrdinalIgnoreCase)))
+                            return (false, $"There is a DNS client '{clients.First(client => String.Equals(client.Name, name, StringComparison.OrdinalIgnoreCase)).Name}' already: a name differs from it in more than upper and lower case.");
+
+                        if (index < 0 && User_Id.TryParse(name) is User_Id userId && node.ExtAPI.TryGetUser(userId, out _))
+                            return (false, $"'{name}' is an account of this {node.Kind.Name} already, and a name that is both is let in as neither. Choose another name.");
+
+                        if (index < 0)
+                        {
+                            clients.Add(new DNSClientEntry(name, [ line ]));
+                            return (true, $"The DNS client '{name}' may ask over SSH with {with}.");
+                        }
+
+                        var existing = clients[index];
+
+                        if (existing.Keys.Contains(line))
+                            return (false, $"The DNS client '{name}' has that key already.");
+
+                        clients[index] = existing with { Keys = [ .. existing.Keys, line ] };
+
+                        return (true, $"The DNS client '{name}' may sign in with {with} as well.");
+
+                    }, cli.Caller.ToString(), out var said);
+
+                    return Task.FromResult<String[]>([ said ]);
 
                 }
 
@@ -206,29 +210,40 @@ namespace cloud.charging.open.DNSServer.CommandLine
                 case "delete":
                 {
 
-                    if (index < 0)
-                        return Task.FromResult<String[]>([ $"There is no DNS client '{name}'." ]);
+                    if (Arguments.Length > 4)
+                        return Task.FromResult<String[]>([ Help() ]);
 
-                    if (Arguments.Length == 3)
-                    {
-                        clients.RemoveAt(index);
-                        return Saved(clients, $"The DNS client '{name}' is taken out.");
-                    }
+                    node.TryUpdateSSHClients(clients => {
 
-                    var fingerprint = Arguments[3];
-                    var existing    = clients[index];
-                    var matching    = existing.Keys.Where(key => FingerprintOf(key).StartsWith(fingerprint, StringComparison.Ordinal) ||
-                                                                 FingerprintOf(key).StartsWith("SHA256:" + fingerprint, StringComparison.Ordinal)).
-                                                    ToArray();
+                        var index = clients.FindIndex(client => client.Name == name);
 
-                    if (matching.Length != 1)
-                        return Task.FromResult<String[]>([ matching.Length == 0
-                                                               ? $"No key of the DNS client '{name}' has the fingerprint '{fingerprint}'."
-                                                               : $"'{fingerprint}' is the beginning of {matching.Length} keys of the DNS client '{name}': say more of it." ]);
+                        if (index < 0)
+                            return (false, $"There is no DNS client '{name}'.");
 
-                    clients[index] = existing with { Keys = [ .. existing.Keys.Where(key => key != matching[0]) ] };
+                        if (Arguments.Length == 3)
+                        {
+                            clients.RemoveAt(index);
+                            return (true, $"The DNS client '{name}' is taken out.");
+                        }
 
-                    return Saved(clients, $"The DNS client '{name}' no longer signs in with {FingerprintOf(matching[0])}.");
+                        var fingerprint = Arguments[3];
+                        var existing    = clients[index];
+                        var matching    = existing.Keys.Where(key => FingerprintOf(key).StartsWith(fingerprint, StringComparison.Ordinal) ||
+                                                                     FingerprintOf(key).StartsWith("SHA256:" + fingerprint, StringComparison.Ordinal)).
+                                                        ToArray();
+
+                        if (matching.Length != 1)
+                            return (false, matching.Length == 0
+                                               ? $"No key of the DNS client '{name}' has the fingerprint '{fingerprint}'."
+                                               : $"'{fingerprint}' is the beginning of {matching.Length} keys of the DNS client '{name}': say more of it.");
+
+                        clients[index] = existing with { Keys = [ .. existing.Keys.Where(key => key != matching[0]) ] };
+
+                        return (true, $"The DNS client '{name}' no longer signs in with {FingerprintOf(matching[0])}.");
+
+                    }, cli.Caller.ToString(), out var said);
+
+                    return Task.FromResult<String[]>([ said ]);
 
                 }
 
@@ -240,14 +255,25 @@ namespace cloud.charging.open.DNSServer.CommandLine
                 case "disable":
                 {
 
-                    if (index < 0)
-                        return Task.FromResult<String[]>([ $"There is no DNS client '{name}'." ]);
+                    if (Arguments.Length != 3)
+                        return Task.FromResult<String[]>([ Help() ]);
 
                     var enabled = verb == "enable";
 
-                    clients[index] = clients[index] with { Enabled = enabled };
+                    node.TryUpdateSSHClients(clients => {
 
-                    return Saved(clients, $"The DNS client '{name}' is switched {(enabled ? "on" : "off")}.");
+                        var index = clients.FindIndex(client => client.Name == name);
+
+                        if (index < 0)
+                            return (false, $"There is no DNS client '{name}'.");
+
+                        clients[index] = clients[index] with { Enabled = enabled };
+
+                        return (true, $"The DNS client '{name}' is switched {(enabled ? "on" : "off")}.");
+
+                    }, cli.Caller.ToString(), out var said);
+
+                    return Task.FromResult<String[]>([ said ]);
 
                 }
 
@@ -297,23 +323,6 @@ namespace cloud.charging.open.DNSServer.CommandLine
             }
 
             return [ .. lines ];
-
-        }
-
-        #endregion
-
-        #region (private) Saved(Clients, Said)
-
-        private Task<String[]> Saved(IEnumerable<DNSClientEntry>  Clients,
-                                     String                       Said)
-        {
-
-            if (!cli.DNSServer.TrySetSSHClients(Clients, out var notSaved))
-                return Task.FromResult<String[]>([ $"Not saved: {notSaved}" ]);
-
-            cli.DNSServer.Log.Notice($"{Said} ({cli.Caller})", "dnsserver", "ssh", "auth");
-
-            return Task.FromResult<String[]>([ Said ]);
 
         }
 

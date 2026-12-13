@@ -34,13 +34,18 @@ namespace cloud.charging.open.DNSServer.CommandLine
     /// </summary>
     /// <remarks>
     /// <code>
-    /// zones                                      every zone, with its SOA and NS records
-    /// zones &lt;zone&gt;                               one of them
-    /// zones add &lt;zone&gt; [&lt;nameServer&gt; ...]       the name server is authoritative for it from now on
-    /// zones remove &lt;zone&gt;                        it is no longer - its records stay
-    /// zones transfer &lt;zone&gt; &lt;address|prefix&gt; ...  whom it may be transferred to (AXFR, IXFR) - none: to nobody
-    /// zones transferKeys &lt;zone&gt; &lt;key&gt; ...        by which TSIG keys as well - none: by none
-    /// zones notify &lt;zone&gt; &lt;address[:port]&gt; ...   whom it tells of each new serial (NOTIFY) - none: nobody
+    /// zones                                                        every zone, with its SOA and NS records
+    /// zones &lt;zone&gt;                                                 one of them
+    /// zones add &lt;zone&gt; [&lt;nameServer&gt; ...]                         add a primary zone
+    /// zones addSecondary &lt;zone&gt; &lt;primary[:port]&gt; ... [key &lt;key&gt;]   add a secondary zone pulled from primaries
+    /// zones remove &lt;zone&gt;                                          remove a zone (primary records stay; secondary records go)
+    /// zones soa &lt;zone&gt; [hostmaster &lt;email&gt;] [refresh &lt;d&gt;] [retry &lt;d&gt;] [expire &lt;d&gt;] [minimum &lt;d&gt;] [nameServers &lt;ns&gt; ...]
+    /// zones nameServers &lt;zone&gt; &lt;nameServer&gt; ...                    update a primary zone's NS records (first is SOA primary)
+    /// zones primaries &lt;zone&gt; &lt;primary[:port]&gt; ... [key &lt;key&gt;|none] update a secondary zone's primaries and TSIG key
+    /// zones refresh &lt;zone&gt; [force]                                 pull a secondary zone from its primary right now
+    /// zones transfer &lt;zone&gt; &lt;address|prefix&gt; ...                   whom it may be transferred to (AXFR, IXFR) - none: to nobody
+    /// zones transferKeys &lt;zone&gt; &lt;key&gt; ...                         by which TSIG keys as well - none: by none
+    /// zones notify &lt;zone&gt; &lt;address[:port]&gt; ...                    whom it tells of each new serial (NOTIFY) - none: nobody
     /// </code>
     /// The name servers are those its NS records name, the first the primary of
     /// its SOA; without one, "ns." and the zone. The hostmaster is
@@ -60,8 +65,13 @@ namespace cloud.charging.open.DNSServer.CommandLine
         /// </summary>
         public const String CommandName = "zones";
 
-        private static readonly String[] Add     = [ "add" ];
-        private static readonly String[] Remove  = [ "remove", "delete" ];
+        private static readonly String[] Add          = [ "add" ];
+        private static readonly String[] AddSecondary = [ "addSecondary", "add-secondary" ];
+        private static readonly String[] Remove       = [ "remove", "delete" ];
+        private static readonly String[] SOA          = [ "soa" ];
+        private static readonly String[] NameServers  = [ "nameServers", "ns" ];
+        private static readonly String[] Primaries    = [ "primaries" ];
+        private static readonly String[] Refresh      = [ "refresh", "sync" ];
 
         /// <summary>
         /// What is set of a zone's transfers, and how it is typed.
@@ -81,12 +91,14 @@ namespace cloud.charging.open.DNSServer.CommandLine
                            : [];
 
             if (Arguments.Length == 2)
-                return ((String[]) [ "add", "remove", .. Transfers ]).
+                return ((String[]) [ "add", "addSecondary", "remove", "soa", "nameServers", "primaries", "refresh", .. Transfers ]).
                            Where (sub => sub.StartsWith(Arguments[1], StringComparison.OrdinalIgnoreCase)).
                            Select(sub => SuggestionResponse.ParameterCompleted($"{CommandName} {sub}"));
 
             // The zones there are, for the one to take away or change.
-            if (Arguments.Length == 3 && (Is(Arguments[1], Remove) || Is(Arguments[1], Transfers)))
+            if (Arguments.Length == 3 &&
+                (Is(Arguments[1], Remove) || Is(Arguments[1], Transfers) || Is(Arguments[1], SOA) ||
+                 Is(Arguments[1], NameServers) || Is(Arguments[1], Primaries) || Is(Arguments[1], Refresh)))
                 return cli.DNSServer.Records.Zones.
                            Select(zone => zone.Name.FullName).
                            Where (name => name.StartsWith(Arguments[2], StringComparison.OrdinalIgnoreCase)).
@@ -100,18 +112,37 @@ namespace cloud.charging.open.DNSServer.CommandLine
 
         #region Execute(Arguments, CancellationToken)
 
-        public override Task<String[]> Execute(String[]           Arguments,
-                                               CancellationToken  CancellationToken)
+        public override async Task<String[]> Execute(String[]           Arguments,
+                                                     CancellationToken  CancellationToken)
+        {
 
-            => Task.FromResult(
-                   Arguments.Length >= 2 && Is(Arguments[1], Add)
-                       ? Added  (Arguments)
-                       : Arguments.Length >= 2 && Is(Arguments[1], Remove)
-                             ? Removed(Arguments)
-                             : Arguments.Length >= 2 && Is(Arguments[1], Transfers)
-                                   ? TransferSet(Arguments)
-                                   : Listed (Arguments)
-               );
+            if (Arguments.Length >= 2 && Is(Arguments[1], Add))
+                return Added(Arguments);
+
+            if (Arguments.Length >= 2 && Is(Arguments[1], AddSecondary))
+                return AddedSecondary(Arguments);
+
+            if (Arguments.Length >= 2 && Is(Arguments[1], Remove))
+                return Removed(Arguments);
+
+            if (Arguments.Length >= 2 && Is(Arguments[1], SOA))
+                return SOASet(Arguments);
+
+            if (Arguments.Length >= 2 && Is(Arguments[1], NameServers))
+                return NameServersSet(Arguments);
+
+            if (Arguments.Length >= 2 && Is(Arguments[1], Primaries))
+                return PrimariesSet(Arguments);
+
+            if (Arguments.Length >= 2 && Is(Arguments[1], Refresh))
+                return await RefreshedAsync(Arguments, CancellationToken).ConfigureAwait(false);
+
+            if (Arguments.Length >= 2 && Is(Arguments[1], Transfers))
+                return TransferSet(Arguments);
+
+            return Listed(Arguments);
+
+        }
 
         #endregion
 
@@ -143,7 +174,29 @@ namespace cloud.charging.open.DNSServer.CommandLine
             foreach (var zone in zones)
             {
 
-                lines.Add($"    {zone.Name.FullName}  serial {zone.Serial}, hostmaster {zone.Hostmaster}");
+                if (zone.IsSecondary)
+                {
+
+                    var expired = zone.IsExpired(DateTimeOffset.UtcNow);
+                    var sync    = cli.DNSServer.Synchronizer.StatusOf(zone.Apex);
+
+                    lines.Add($"    {zone.Name.FullName}  [secondary] " +
+                              (zone.HasSyncedData
+                                   ? $"serial {zone.Serial}, {zone.SyncedRecords.Count} record(s){(expired ? " (EXPIRED - answering SERVFAIL)" : "")}"
+                                   : "awaiting initial transfer (answering SERVFAIL)"));
+                    lines.Add($"        pulled from {String.Join(", ", zone.Primaries.Select(Zone.TextOf))}" +
+                              (zone.PrimaryKey is not null ? $" (TSIG key {zone.PrimaryKey.FullName})" : ""));
+
+                    if (sync is not null)
+                        lines.Add($"        sync state: {sync.State}" +
+                                  (sync.FromPrimary is not null ? $" from {sync.FromPrimary}" : "") +
+                                  (sync.Error is not null ? $" - {sync.Error}" : ""));
+
+                }
+                else
+                {
+                    lines.Add($"    {zone.Name.FullName}  serial {zone.Serial}, hostmaster {zone.Hostmaster}");
+                }
 
                 foreach (var record in records.MadeBy(zone))
                     lines.Add($"        {Regex.Replace(record.ToZoneFileString().Trim(), @"\s+", " ")}");
@@ -156,7 +209,7 @@ namespace cloud.charging.open.DNSServer.CommandLine
 
                 if (cli.DNSServer.Transfers.LastTransfers.TryGetValue(zone.Apex, out var last))
                     lines.Add(last.Refused is null
-                                  ? $"        last {last.Kind} {last.At.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC to {last.To}, serial {last.Serial}"
+                                  ? $"        last {last.Kind} {last.At.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC to {last.To}, serial {last.Serial}{(last.Messages > 1 ? $" ({last.Messages} messages)" : "")}"
                                   : $"        last {last.Kind} refused {last.At.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC to {last.To}: {last.Refused}");
 
                 foreach (var notified in cli.DNSServer.Notifier.LastNotifies.
@@ -192,6 +245,229 @@ namespace cloud.charging.open.DNSServer.CommandLine
             return change.Note is not null
                        ? [ change.Said, change.Note ]
                        : [ change.Said ];
+
+        }
+
+        private String[] AddedSecondary(String[] Arguments)
+        {
+
+            if (Arguments.Length < 4)
+                return [ $"{CommandName} addSecondary <zone> <primary[:port]> ... [key <tsigKey>] - e.g. '{CommandName} addSecondary partner.example.org 192.0.2.1:5353'" ];
+
+            if (!cli.MayDo(Permission.Edit(DNSServerAccess.NameServer), CommandName, out var refused))
+                return [ refused ];
+
+            var     primaries  = new List<String>();
+            String? primaryKey = null;
+
+            for (var i = 3; i < Arguments.Length; i++)
+            {
+                if (Arguments[i].StartsWith("key=", StringComparison.OrdinalIgnoreCase))
+                {
+                    var val = Arguments[i][4..].Trim();
+                    if (val.Length == 0)
+                        return [ "Missing TSIG key name after 'key='." ];
+                    primaryKey = val;
+                }
+                else if (Arguments[i].Equals("key", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (i + 1 >= Arguments.Length)
+                        return [ "Missing TSIG key name after 'key'." ];
+                    primaryKey = Arguments[++i];
+                }
+                else
+                    primaries.Add(Arguments[i]);
+            }
+
+            var change = cli.DNSServer.AddSecondaryZone(Arguments[2], primaries, primaryKey, cli.Caller.ToString());
+
+            return change.Note is not null
+                       ? [ change.Said, change.Note ]
+                       : [ change.Said ];
+
+        }
+
+        private String[] SOASet(String[] Arguments)
+        {
+
+            var usage = $"{CommandName} soa <zone> [hostmaster <email>] [refresh <d>] [retry <d>] [expire <d>] [minimum <d>] [nameServers <ns> ...] " +
+                        $"(or positional: '{CommandName} soa <zone> <hostmaster> <refresh> <retry> <expire> <minimum>')";
+
+            if (Arguments.Length < 4)
+                return [ usage ];
+
+            if (!cli.MayDo(Permission.Edit(DNSServerAccess.NameServer), CommandName, out var refused))
+                return [ refused ];
+
+            var           zoneName    = Arguments[2];
+            String?       hostmaster  = null;
+            String?       refresh     = null;
+            String?       retry       = null;
+            String?       expire      = null;
+            String?       minimum     = null;
+            List<String>? nameServers = null;
+
+            var keywords = new[] { "hostmaster", "refresh", "retry", "expire", "minimum", "nameservers", "ns" };
+
+            static Boolean IsKeywordToken(String Token, String[] Keywords)
+            {
+                var eq   = Token.IndexOf('=');
+                var head = (eq > 0 ? Token[..eq] : Token).ToLowerInvariant();
+                return Keywords.Contains(head);
+            }
+
+            // Positional shorthand: zones soa <zone> <hostmaster> <refresh> <retry> <expire> <minimum>
+            if (Arguments.Length == 8 && !IsKeywordToken(Arguments[3], keywords))
+            {
+                hostmaster = Arguments[3];
+                refresh    = Arguments[4];
+                retry      = Arguments[5];
+                expire     = Arguments[6];
+                minimum    = Arguments[7];
+            }
+            else
+            {
+                for (var i = 3; i < Arguments.Length; i++)
+                {
+                    var token       = Arguments[i];
+                    var eq          = token.IndexOf('=');
+                    var key         = (eq > 0 ? token[..eq] : token).ToLowerInvariant();
+                    var inlineValue = eq > 0 ? token[(eq + 1)..] : null;
+
+                    String? NextValue(ref Int32 Index)
+                    {
+                        if (inlineValue is not null)
+                            return inlineValue.Length > 0 ? inlineValue : null;
+                        return Index + 1 < Arguments.Length ? Arguments[++Index] : null;
+                    }
+
+                    switch (key)
+                    {
+                        case "hostmaster":
+                            hostmaster = NextValue(ref i);
+                            if (hostmaster is null) return [ usage ];
+                            break;
+                        case "refresh":
+                            refresh = NextValue(ref i);
+                            if (refresh is null) return [ usage ];
+                            break;
+                        case "retry":
+                            retry = NextValue(ref i);
+                            if (retry is null) return [ usage ];
+                            break;
+                        case "expire":
+                            expire = NextValue(ref i);
+                            if (expire is null) return [ usage ];
+                            break;
+                        case "minimum":
+                            minimum = NextValue(ref i);
+                            if (minimum is null) return [ usage ];
+                            break;
+                        case "nameservers" or "ns":
+                            nameServers = [];
+                            if (inlineValue is not null)
+                            {
+                                foreach (var part in inlineValue.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                                    nameServers.Add(part);
+                            }
+                            while (i + 1 < Arguments.Length && !IsKeywordToken(Arguments[i + 1], keywords))
+                            {
+                                foreach (var part in Arguments[++i].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                                    nameServers.Add(part);
+                            }
+                            if (nameServers.Count == 0) return [ usage ];
+                            break;
+                        default:
+                            return [ $"Unknown SOA field '{Arguments[i]}'. {usage}" ];
+                    }
+                }
+            }
+
+            var change = cli.DNSServer.SetZoneSOA(zoneName, nameServers, hostmaster, refresh, retry, expire, minimum, cli.Caller.ToString());
+
+            return change.Note is not null
+                       ? [ change.Said, change.Note ]
+                       : [ change.Said ];
+
+        }
+
+        private String[] NameServersSet(String[] Arguments)
+        {
+
+            if (Arguments.Length < 4)
+                return [ $"{CommandName} nameServers <zone> <nameServer> ... - e.g. '{CommandName} nameServers example.org ns1.example.org ns2.example.org'" ];
+
+            if (!cli.MayDo(Permission.Edit(DNSServerAccess.NameServer), CommandName, out var refused))
+                return [ refused ];
+
+            var change = cli.DNSServer.SetZoneSOA(Arguments[2], Arguments[3..], null, null, null, null, null, cli.Caller.ToString());
+
+            return change.Note is not null
+                       ? [ change.Said, change.Note ]
+                       : [ change.Said ];
+
+        }
+
+        private String[] PrimariesSet(String[] Arguments)
+        {
+
+            if (Arguments.Length < 4)
+                return [ $"{CommandName} primaries <zone> <primary[:port]> ... [key <tsigKey>|none]" ];
+
+            if (!cli.MayDo(Permission.Edit(DNSServerAccess.NameServer), CommandName, out var refused))
+                return [ refused ];
+
+            var     primaries  = new List<String>();
+            String? primaryKey = null;
+            var     updateKey  = false;
+
+            for (var i = 3; i < Arguments.Length; i++)
+            {
+                if (Arguments[i].StartsWith("key=", StringComparison.OrdinalIgnoreCase))
+                {
+                    var next = Arguments[i][4..].Trim();
+                    if (next.Length == 0)
+                        return [ "Missing TSIG key name (or 'none') after 'key='." ];
+                    updateKey  = true;
+                    primaryKey = next.Equals("none", StringComparison.OrdinalIgnoreCase) ? null : next;
+                }
+                else if (Arguments[i].Equals("key", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (i + 1 >= Arguments.Length)
+                        return [ "Missing TSIG key name (or 'none') after 'key'." ];
+                    var next = Arguments[++i];
+                    updateKey  = true;
+                    primaryKey = next.Equals("none", StringComparison.OrdinalIgnoreCase) ? null : next;
+                }
+                else
+                    primaries.Add(Arguments[i]);
+            }
+
+            var change = cli.DNSServer.SetZonePrimaries(Arguments[2],
+                                                        primaries.Count > 0 ? primaries : null,
+                                                        primaryKey,
+                                                        updateKey,
+                                                        cli.Caller.ToString());
+
+            return [ change.Said ];
+
+        }
+
+        private async Task<String[]> RefreshedAsync(String[]           Arguments,
+                                                    CancellationToken  CancellationToken)
+        {
+
+            if (Arguments.Length is < 3 or > 4)
+                return [ $"{CommandName} refresh <zone> [force]" ];
+
+            if (!cli.MayDo(Permission.Edit(DNSServerAccess.NameServer), CommandName, out var refused))
+                return [ refused ];
+
+            var force = Arguments.Length == 4 && Arguments[3].Equals("force", StringComparison.OrdinalIgnoreCase);
+
+            var (_, _, message) = await cli.DNSServer.Synchronizer.RefreshNowAsync(Arguments[2], force, CancellationToken).ConfigureAwait(false);
+
+            return [ message ];
 
         }
 
@@ -266,9 +542,10 @@ namespace cloud.charging.open.DNSServer.CommandLine
 
         public override String Help()
 
-            => $"{CommandName} [<zone> | add <zone> [<nameServer> ...] | remove <zone> | transfer|transferKeys|notify <zone> <value> ... | none] - " +
-                "the zones the name server is authoritative for, with the SOA and NS records it makes: listed, added, removed - and whom each is " +
-                "transferred to, by address or TSIG key, and whom it tells of a new serial";
+            => $"{CommandName} [<zone> | add <zone> [<ns> ...] | addSecondary <zone> <primary[:port]> ... [key <key>] | remove <zone> | " +
+                "soa <zone> ... | nameServers <zone> <ns> ... | primaries <zone> <primary[:port]> ... | refresh <zone> [force] | " +
+                "transfer|transferKeys|notify <zone> <value> ... | none] - " +
+                "primary and secondary zones, SOA parameters, transfers and synchronization";
 
         #endregion
 

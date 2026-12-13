@@ -29,8 +29,9 @@ namespace cloud.charging.open.DNSServer.CommandLine
 
     /// <summary>
     /// The records of one type: listed, added and removed - what 'aRecords',
-    /// 'aaaaRecords', 'txtRecords', 'cnameRecords', 'mxRecords', 'srvRecords'
-    /// and 'ptrRecords' have in common.
+    /// 'aaaaRecords', 'txtRecords', 'cnameRecords', 'mxRecords', 'srvRecords',
+    /// 'ptrRecords', 'caaRecords', 'tlsaRecords', 'sshfpRecords', 'svcbRecords'
+    /// and 'httpsRecords' have in common.
     /// </summary>
     /// <remarks>
     /// <code>
@@ -63,10 +64,11 @@ namespace cloud.charging.open.DNSServer.CommandLine
                                               String                  Name,
                                               String                  DataWord,
                                               String                  Example,
-                                              Int32                   DataWords     = 1,
-                                              String?                 ValueWord     = null,
-                                              String?                 ValueExample  = null) : ACLICommand<DNSServerCLI>(CLI),
-                                                                                              ICLICommand
+                                              Int32                   DataWords          = 1,
+                                              String?                 ValueWord          = null,
+                                              String?                 ValueExample       = null,
+                                              Boolean                 VariableDataWords  = false) : ACLICommand<DNSServerCLI>(CLI),
+                                                                                                    ICLICommand
     {
 
         #region Data
@@ -165,16 +167,42 @@ namespace cloud.charging.open.DNSServer.CommandLine
         {
 
             // xRecords add <name> <data words> [<ttl>]
-            if (Arguments.Length < 3 + DataWords || Arguments.Length > 4 + DataWords)
+            if (VariableDataWords
+                    ? Arguments.Length < 3 + DataWords
+                    : Arguments.Length < 3 + DataWords || Arguments.Length > 4 + DataWords)
                 return [ $"{Name} add <name> {DataWord} [<ttl>] - e.g. '{Name} add {Example} 1h'" ];
 
             if (!cli.MayDo(Permission.Edit(DNSServerAccess.NameServer), Name, out var refused))
                 return [ refused ];
 
+            String  data;
+            String? ttl;
+
+            if (VariableDataWords)
+            {
+
+                var hasTrailingTTL = Arguments.Length > 3 + DataWords &&
+                                     !Arguments[^1].Contains('=') &&
+                                     DNSServerSettings.TryParseTTL(Arguments[^1], out _);
+
+                data  = String.Join(" ", hasTrailingTTL ? Arguments[3..^1] : Arguments[3..]);
+                ttl   = hasTrailingTTL ? Arguments[^1] : null;
+
+            }
+            else
+            {
+
+                data  = Type == DNSResourceRecordTypes.CAA
+                            ? $"{Arguments[3]} {Arguments[4]} \"{QuoteRemoved(Arguments[5])}\""
+                            : String.Join(" ", Arguments[3..(3 + DataWords)]);
+                ttl   = Arguments.Length == 4 + DataWords ? Arguments[^1] : null;
+
+            }
+
             var change = cli.DNSServer.Add(Type,
                                            Arguments[2],
-                                           String.Join(" ", Arguments[3..(3 + DataWords)]),
-                                           Arguments.Length == 4 + DataWords ? Arguments[^1] : null,
+                                           data,
+                                           ttl,
                                            cli.Caller.ToString());
 
             return change.Note is not null
@@ -190,18 +218,38 @@ namespace cloud.charging.open.DNSServer.CommandLine
         private String[] Removed(String[] Arguments)
         {
 
-            if (Arguments.Length is < 3 or > 4)
+            var validLength = VariableDataWords
+                                  ? Arguments.Length >= 3
+                                  : Arguments.Length == 3 ||
+                                    Arguments.Length == 4 ||
+                                    Arguments.Length == 3 + DataWords;
+
+            if (!validLength)
                 return [ $"{Name} remove <name> [{ValueWord ?? DataWord}] - e.g. '{Name} remove {ValueExample ?? Example}'" ];
 
             if (!cli.MayDo(Permission.Edit(DNSServerAccess.NameServer), Name, out var refused))
                 return [ refused ];
 
+            var data = Arguments.Length == 3
+                           ? null
+                           : Type == DNSResourceRecordTypes.CAA && Arguments.Length == 6
+                                 ? $"{Arguments[3]} {Arguments[4]} \"{QuoteRemoved(Arguments[5])}\""
+                                 : Type == DNSResourceRecordTypes.CAA && Arguments.Length == 4
+                                       ? $"\"{QuoteRemoved(Arguments[3])}\""
+                                       : String.Join(" ", Arguments[3..]);
+
             return [ cli.DNSServer.Remove(Type,
                                           Arguments[2],
-                                          Arguments.Length == 4 ? Arguments[3] : null,
+                                          data,
                                           cli.Caller.ToString()).Said ];
 
         }
+
+        private static String QuoteRemoved(String Text)
+
+            => Text.Length >= 2 && Text.StartsWith('"') && Text.EndsWith('"')
+                   ? Text[1..^1]
+                   : Text;
 
         #endregion
 
@@ -221,10 +269,15 @@ namespace cloud.charging.open.DNSServer.CommandLine
         protected virtual String DataOf(IDNSResourceRecord Record)
 
             => Record switch {
-                   TXT txt  => $"\"{txt.Text}\"",
-                   MX  mx   => $"{mx.Preference} {mx.Exchange.FullName}",
-                   SRV srv  => $"{srv.Priority} {srv.Weight} {srv.Port.ToUInt16()} {srv.Target.FullName}",
-                   _        => ResourceRecords.ValueOf(Record) ?? ""
+                   TXT   txt    => $"\"{txt.Text}\"",
+                   MX    mx     => $"{mx.Preference} {mx.Exchange.FullName}",
+                   SRV   srv    => $"{srv.Priority} {srv.Weight} {srv.Port.ToUInt16()} {srv.Target.FullName}",
+                   CAA   caa    => $"{caa.Flags} {caa.Tag} \"{caa.Value}\"",
+                   TLSA  tlsa   => $"{tlsa.CertificateUsage} {tlsa.Selector} {tlsa.MatchingType} {Convert.ToHexString(tlsa.CertificateAssociationData).ToLowerInvariant()}",
+                   SSHFP sshfp  => $"{(Byte) sshfp.FingerprintAlgorithm} {(Byte) sshfp.FingerprintType} {Convert.ToHexString(sshfp.Fingerprint).ToLowerInvariant()}",
+                   SVCB  svcb   => ResourceRecords.RDataOf(svcb),
+                   HTTPS https  => ResourceRecords.RDataOf(https),
+                   _            => ResourceRecords.ValueOf(Record) ?? ""
                };
 
         #endregion

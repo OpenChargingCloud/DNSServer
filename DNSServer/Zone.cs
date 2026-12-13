@@ -160,6 +160,64 @@ namespace cloud.charging.open.DNSServer
         public IReadOnlyList<System.Net.IPEndPoint> Notify         { get; init; } = [];
 
         /// <summary>
+        /// For a secondary zone: the primary name server endpoints this zone is
+        /// transferred from (AXFR, RFC 5936) and accepts NOTIFY from (RFC 1996).
+        /// Empty for a primary zone.
+        /// </summary>
+        public IReadOnlyList<System.Net.IPEndPoint> Primaries      { get; init; } = [];
+
+        /// <summary>
+        /// Optional TSIG key name used to authenticate SOA/AXFR requests to
+        /// <see cref="Primaries"/> and verify their responses (RFC 8945).
+        /// </summary>
+        public DomainName?                          PrimaryKey     { get; init; }
+
+        /// <summary>
+        /// When this secondary zone last verified or transferred its SOA from a
+        /// primary; null while no initial transfer has succeeded yet.
+        /// </summary>
+        public DateTimeOffset?                      SyncedAt       { get; init; }
+
+        /// <summary>
+        /// For a secondary zone: the TTL of the SOA record transferred from its
+        /// primary. Null uses the server's default TTL.
+        /// </summary>
+        public TimeSpan?                            SOATTL         { get; init; }
+
+        /// <summary>
+        /// For a secondary zone: the non-SOA records transferred from its
+        /// primary (including apex NS records, zone data, delegations and glue).
+        /// </summary>
+        public IReadOnlyList<IDNSResourceRecord>    SyncedRecords  { get; init; } = [];
+
+        /// <summary>
+        /// Whether this zone is a secondary zone pulled from <see cref="Primaries"/>.
+        /// </summary>
+        public Boolean                              IsSecondary
+            => Primaries.Count > 0;
+
+        /// <summary>
+        /// Whether this zone is a primary zone authored locally.
+        /// </summary>
+        public Boolean                              IsPrimary
+            => Primaries.Count == 0;
+
+        /// <summary>
+        /// Whether this zone currently holds data to serve (always true for a
+        /// primary zone; true for a secondary zone once an initial transfer has
+        /// succeeded).
+        /// </summary>
+        public Boolean                              HasSyncedData
+            => !IsSecondary || SyncedAt is not null;
+
+        /// <summary>
+        /// Whether a secondary zone lacks an initial transfer or has passed its
+        /// SOA <see cref="Expire"/> window without reaching any primary (RFC 1034 §4.3.5).
+        /// </summary>
+        public Boolean IsExpired(DateTimeOffset Now)
+            => IsSecondary && (SyncedAt is null || Now - SyncedAt.Value >= Expire);
+
+        /// <summary>
         /// The name of the zone as two names are compared.
         /// </summary>
         public String                               Apex
@@ -191,6 +249,24 @@ namespace cloud.charging.open.DNSServer
                    };
 
         }
+
+        /// <summary>
+        /// A new secondary zone transferred from <paramref name="Primaries"/>:
+        /// answers SERVFAIL until its initial AXFR completes.
+        /// </summary>
+        public static Zone NewSecondary(DomainName                            Name,
+                                        IReadOnlyList<System.Net.IPEndPoint>  Primaries,
+                                        DomainName?                           PrimaryKey = null)
+
+            => new () {
+                   Name         = Name,
+                   NameServers  = [ DomainName.ParseLenient("ns." + Name.FullName) ],
+                   Hostmaster   = SimpleEMailAddress.Parse("hostmaster@" + Name.FullName.TrimEnd('.')),
+                   Serial       = 0,
+                   Primaries    = Primaries,
+                   PrimaryKey   = PrimaryKey,
+                   SyncedAt     = null
+               };
 
         #endregion
 
@@ -354,7 +430,7 @@ namespace cloud.charging.open.DNSServer
 
             => new (Name,
                     DNSQueryClasses.IN,
-                    TTL,
+                    SOATTL ?? TTL,
                     NameServers[0],
                     Hostmaster,
                     Serial,
@@ -401,6 +477,17 @@ namespace cloud.charging.open.DNSServer
             }
 
             var where = $"The zone {name.FullName}";
+
+            String[] knownKeys = [ "name", "nameServers", "hostmaster", "serial", "refresh", "retry", "expire", "minimum",
+                                   "transfer", "transferKeys", "notify",
+                                   "primaries", "primaryKey", "syncedAt", "soaTTL", "syncedRecords" ];
+
+            foreach (var property in json.Properties())
+                if (!knownKeys.Contains(property.Name, StringComparer.Ordinal))
+                {
+                    Error = $"{where}: unknown key \"{property.Name}\" (expected one of {String.Join(", ", knownKeys.Select(k => $"\"{k}\""))}).";
+                    return false;
+                }
 
             #region nameServers
 
@@ -503,13 +590,103 @@ namespace cloud.charging.open.DNSServer
 
             if (!TryParseList(json, "transfer", where, "address or prefix it may be transferred to", text => TryParseTransfer(text, out var network) ? network : (System.Net.IPNetwork?) null, out var transfer, out Error) ||
                 !TryParseList(json, "notify",   where, "address to tell of a new serial, with a port where not 53", text => TryParseNotify(text, out var endPoint) ? endPoint : null, out var notify, out Error) ||
-                !TryParseList(json, "transferKeys", where, "name of a TSIG key", text => ResourceRecords.TryParseName(text, out var key, out _) ? key : null, out var transferKeys, out Error))
+                !TryParseList(json, "transferKeys", where, "name of a TSIG key", text => ResourceRecords.TryParseName(text, out var key, out _) ? key : null, out var transferKeys, out Error) ||
+                !TryParseList(json, "primaries", where, "primary server address, with a port where not 53", text => TryParseNotify(text, out var primaryEndPoint) ? primaryEndPoint : null, out var primaries, out Error))
                 return false;
 
+            DomainName? primaryKey = null;
+
+            if (json["primaryKey"] is JToken primaryKeyToken && primaryKeyToken.Type != JTokenType.Null)
+            {
+
+                if (primaryKeyToken.Type != JTokenType.String ||
+                    !ResourceRecords.TryParseName(primaryKeyToken.Value<String>()!, out primaryKey, out _))
+                {
+                    Error = $"{where}: '{primaryKeyToken}' of its \"primaryKey\" is no name of a TSIG key.";
+                    return false;
+                }
+
+            }
+
+            DateTimeOffset? syncedAt = null;
+
+            if (json["syncedAt"] is JToken syncedAtToken && syncedAtToken.Type != JTokenType.Null)
+            {
+
+                var syncedText = syncedAtToken.Type == JTokenType.Date
+                                     ? syncedAtToken.Value<DateTime>().ToString("o", CultureInfo.InvariantCulture)
+                                     : syncedAtToken.Type == JTokenType.String
+                                           ? syncedAtToken.Value<String>()
+                                           : null;
+
+                if (syncedText is null ||
+                    !DateTimeOffset.TryParse(syncedText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsedSyncedAt))
+                {
+                    Error = $"{where}: \"syncedAt\" is no ISO-8601 timestamp: '{syncedAtToken}'.";
+                    return false;
+                }
+
+                syncedAt = parsedSyncedAt;
+
+            }
+
+            TimeSpan? soaTTL = null;
+
+            if (json["soaTTL"] is JToken soaTTLToken && soaTTLToken.Type != JTokenType.Null)
+            {
+
+                if (soaTTLToken.Type != JTokenType.Integer ||
+                    soaTTLToken.Value<Int64>() is < 0 or > Int32.MaxValue)
+                {
+                    Error = $"{where}: \"soaTTL\" is no number of seconds: '{soaTTLToken}'.";
+                    return false;
+                }
+
+                soaTTL = TimeSpan.FromSeconds(soaTTLToken.Value<Int64>());
+
+            }
+
+            IReadOnlyList<IDNSResourceRecord> syncedRecords = [];
+
+            if (json["syncedRecords"] is JToken syncedRecordsToken && syncedRecordsToken.Type != JTokenType.Null)
+            {
+
+                if (syncedRecordsToken is not JArray syncedArray ||
+                    syncedArray.Any(entry => entry.Type != JTokenType.String))
+                {
+                    Error = $"{where}: \"syncedRecords\" is no list of zone-file record lines.";
+                    return false;
+                }
+
+                if (!ResourceRecords.TryParse(syncedArray.Select(entry => entry.Value<String>()!),
+                                              soaTTL ?? TimeSpan.FromHours(1),
+                                              out var parsedSynced,
+                                              out var syncedError))
+                {
+                    Error = $"{where}: \"syncedRecords\": {syncedError}";
+                    return false;
+                }
+
+                syncedRecords = parsedSynced;
+
+            }
+
+            if (primaries.Count == 0 && primaryKey is not null)
+            {
+                Error = $"{where}: \"primaryKey\" is only for a secondary zone with \"primaries\".";
+                return false;
+            }
+
             zone = zone with {
-                       Transfer      = [ .. transfer.Select(network => network!.Value) ],
-                       Notify        = [ .. notify!       ],
-                       TransferKeys  = [ .. transferKeys! ]
+                       Serial         = primaries.Count > 0 && json["serial"] is null ? 0u : zone.Serial,
+                       Transfer       = [ .. transfer.Select(network => network!.Value) ],
+                       Notify         = [ .. notify!       ],
+                       TransferKeys   = [ .. transferKeys! ],
+                       Primaries      = [ .. primaries!    ],
+                       PrimaryKey     = primaryKey,
+                       SyncedAt       = primaries.Count > 0 ? syncedAt : null,
+                       SOATTL         = primaries.Count > 0 ? soaTTL   : null,
+                       SyncedRecords  = primaries.Count > 0 ? syncedRecords : []
                    };
 
             #endregion
@@ -598,21 +775,45 @@ namespace cloud.charging.open.DNSServer
         /// <summary>
         /// The zone as the "zones" of the "dnsServer" section write it.
         /// </summary>
-        public JObject ToJSON()
+        public JObject ToJSON(Boolean IncludeSyncedRecords = true)
+        {
 
-            => new (
-                   new JProperty("name",          Name.FullName),
-                   new JProperty("nameServers",   new JArray(NameServers.Select(nameServer => nameServer.FullName))),
-                   new JProperty("hostmaster",    Hostmaster.ToString()),
-                   new JProperty("serial",        Serial),
-                   new JProperty("refresh",       (Int64) Refresh.TotalSeconds),
-                   new JProperty("retry",         (Int64) Retry.  TotalSeconds),
-                   new JProperty("expire",        (Int64) Expire. TotalSeconds),
-                   new JProperty("minimum",       (Int64) Minimum.TotalSeconds),
-                   new JProperty("transfer",      new JArray(Transfer.    Select(network  => TextOf(network)))),
-                   new JProperty("transferKeys",  new JArray(TransferKeys.Select(key      => key.FullName))),
-                   new JProperty("notify",        new JArray(Notify.      Select(endPoint => TextOf(endPoint))))
-               );
+            var json = new JObject(
+                           new JProperty("name",          Name.FullName),
+                           new JProperty("nameServers",   new JArray(NameServers.Select(nameServer => nameServer.FullName))),
+                           new JProperty("hostmaster",    Hostmaster.ToString()),
+                           new JProperty("serial",        Serial),
+                           new JProperty("refresh",       (Int64) Refresh.TotalSeconds),
+                           new JProperty("retry",         (Int64) Retry.  TotalSeconds),
+                           new JProperty("expire",        (Int64) Expire. TotalSeconds),
+                           new JProperty("minimum",       (Int64) Minimum.TotalSeconds),
+                           new JProperty("transfer",      new JArray(Transfer.    Select(network  => TextOf(network)))),
+                           new JProperty("transferKeys",  new JArray(TransferKeys.Select(key      => key.FullName))),
+                           new JProperty("notify",        new JArray(Notify.      Select(endPoint => TextOf(endPoint))))
+                       );
+
+            if (IsSecondary)
+            {
+
+                json.Add(new JProperty("primaries", new JArray(Primaries.Select(endPoint => TextOf(endPoint)))));
+
+                if (PrimaryKey is not null)
+                    json.Add(new JProperty("primaryKey", PrimaryKey.FullName));
+
+                if (SyncedAt is DateTimeOffset syncedAt)
+                    json.Add(new JProperty("syncedAt", syncedAt.ToString("o", CultureInfo.InvariantCulture)));
+
+                if (SOATTL is TimeSpan ttl)
+                    json.Add(new JProperty("soaTTL", (Int64) ttl.TotalSeconds));
+
+                if (IncludeSyncedRecords && SyncedRecords.Count > 0)
+                    json.Add(new JProperty("syncedRecords", new JArray(SyncedRecords.Select(record => record.ToZoneFileString()))));
+
+            }
+
+            return json;
+
+        }
 
         #endregion
 
