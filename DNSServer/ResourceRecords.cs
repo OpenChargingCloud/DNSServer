@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * Copyright (c) 2026-2027 GraphDefined GmbH <achim.friedland@graphdefined.com>
  * This file is part of DNSServer <https://github.com/OpenChargingCloud/DNSServer>
  *
  * Licensed under the Affero GPL license, Version 3.0 (the "License");
@@ -22,6 +22,7 @@ using System.Diagnostics.CodeAnalysis;
 
 using org.GraphDefined.Vanaheimr.Hermod;
 using org.GraphDefined.Vanaheimr.Hermod.DNS;
+using org.GraphDefined.Vanaheimr.Hermod.Mail;
 
 #endregion
 
@@ -1564,6 +1565,15 @@ namespace cloud.charging.open.DNSServer
                     return false;
                 }
 
+                // A primary may name the root where there is nobody to write to, but
+                // the SOA a zone makes is written from an e-mail address: kept under
+                // another one, the zone would no longer be the one of its primary.
+                if (OpeningSOA.EMail is not SimpleEMailAddress hostmaster)
+                {
+                    Error = $"The SOA of {zone.Name.FullName} names '{OpeningSOA.ResponsibleName.FullName}' as its hostmaster, which is no mailbox.";
+                    return false;
+                }
+
                 var apexNS = TransferredRecords.
                                  OfType<NS>().
                                  Where (ns => Normalized(ns.DomainName.FullName) == apex).
@@ -1588,7 +1598,7 @@ namespace cloud.charging.open.DNSServer
 
                 var updated = zone with {
                                   NameServers    = apexNS,
-                                  Hostmaster     = OpeningSOA.EMail,
+                                  Hostmaster     = hostmaster,
                                   Serial         = OpeningSOA.Serial,
                                   Refresh        = OpeningSOA.Refresh,
                                   Retry          = OpeningSOA.Retry,

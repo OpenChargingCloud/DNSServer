@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * Copyright (c) 2026-2027 GraphDefined GmbH <achim.friedland@graphdefined.com>
  * This file is part of DNSServer <https://github.com/OpenChargingCloud/DNSServer>
  *
  * Licensed under the Affero GPL license, Version 3.0 (the "License");
@@ -637,6 +637,42 @@ namespace cloud.charging.open.DNSServer.Tests
             Assert.Multiple(() => {
                 Assert.That(expiredReply.ResponseCode,          Is.EqualTo(DNSResponseCodes.ServerFailure));
                 Assert.That(expiredReply.IsAuthoritativeAnswer, Is.False);
+            });
+
+        }
+
+        #endregion
+
+        #region ATransferWhoseSOANamesNobodyToWriteTo_IsRefusedAndSaysSo()
+
+        /// <summary>
+        /// The mailbox of an SOA may be the root, which says that there is nobody
+        /// to write to. A zone here has a hostmaster, so such a transfer is not
+        /// taken over - and not under another address either.
+        /// </summary>
+        [Test]
+        public async Task ATransferWhoseSOANamesNobodyToWriteTo_IsRefusedAndSaysSo()
+        {
+
+            var secondary = await StartNode(NewDirectory());
+
+            await ConsoleOf(secondary, "zones addSecondary nobody.example.org 192.0.2.250:53");
+
+            var name      = DomainName.Parse("nobody.example.org.");
+            var nobody    = SOA.TryParseFromJSON(name, TimeSpan.FromHours(1), "ns.example.org. . 7 3600 600 86400 60")!;
+            var somebody  = SOA.TryParseFromJSON(name, TimeSpan.FromHours(1), "ns.example.org. dnsadmin.example.org. 8 3600 600 86400 60")!;
+
+            var refused   = secondary.Records.TryApplySecondaryTransfer("nobody.example.org", nobody,   [], DateTimeOffset.UtcNow, out var notUpdated, out var error);
+            var taken     = secondary.Records.TryApplySecondaryTransfer("nobody.example.org", somebody, [], DateTimeOffset.UtcNow, out var updated,    out _);
+
+            Assert.Multiple(() => {
+                Assert.That(nobody.EMail,                     Is.Null);
+                Assert.That(refused,                          Is.False);
+                Assert.That(notUpdated,                       Is.Null);
+                Assert.That(error,                            Does.Contain("names '.' as its hostmaster"));
+                Assert.That(taken,                            Is.True);
+                Assert.That(updated?.Serial,                  Is.EqualTo(8));
+                Assert.That(updated?.Hostmaster.ToString(),   Is.EqualTo("dnsadmin@example.org"));
             });
 
         }
